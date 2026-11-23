@@ -199,6 +199,20 @@ desktop, tablet, and mobile viewport samples. Hosted CI and deployed preview
 controls still need verification for this candidate, which remains pending
 review and release approval.
 
+## G1-I1 local synthetic authorization candidate
+
+The NestJS integration harness registers one read-only organization-profile
+route with a local JWKS, synthetic COM Head Office grants, and an in-memory
+audit sink. The route verifies RS256 bearer identities, checks the exact
+scope and test release state on every request, and requires an allow audit
+event before returning a synthetic response.
+
+The normal API does not register this route. The synthetic module permits
+explicit registration only in the test environment. Production identity is not configured. No schema
+changes or migrations were performed. Production roles, audit policy, and
+pilot activation remain pending the decisions in
+`docs/product/OPEN-PRODUCT-DECISIONS.md`.
+
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.
