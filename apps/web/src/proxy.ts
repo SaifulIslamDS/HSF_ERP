@@ -2,21 +2,28 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import {
   PREVIEW_ACCESS_COOKIE,
+  PREVIEW_NO_STORE,
   isPreviewGateEnabled,
   isPreviewSessionValid,
   safeReturnTo,
   createPublicUrl,
 } from "@/lib/preview-access";
 
-const PUBLIC_API_PATHS = new Set(["/api/health", "/api/access/verify", "/api/access/logout"]);
+const ACCESS_API_PATHS = new Set(["/api/access/verify", "/api/access/logout"]);
 
 function isPublicAsset(pathname: string): boolean {
   return (
-    pathname.startsWith("/_next/") ||
+    pathname.startsWith("/_next/static/") ||
+    pathname === "/_next/image" ||
     pathname.startsWith("/branding/") ||
     pathname === "/favicon.ico" ||
     pathname === "/icon.png"
   );
+}
+
+function withoutStorage(response: NextResponse): NextResponse {
+  response.headers.set("Cache-Control", PREVIEW_NO_STORE);
+  return response;
 }
 
 function accessRedirect(request: NextRequest): NextResponse {
@@ -32,9 +39,11 @@ function accessRedirect(request: NextRequest): NextResponse {
 export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (isPublicAsset(pathname) || PUBLIC_API_PATHS.has(pathname)) {
+  if (isPublicAsset(pathname) || pathname === "/api/health") {
     return NextResponse.next();
   }
+
+  if (ACCESS_API_PATHS.has(pathname)) return withoutStorage(NextResponse.next());
 
   if (!isPreviewGateEnabled()) {
     return NextResponse.next();
@@ -44,23 +53,25 @@ export function proxy(request: NextRequest) {
   const hasPreviewAccess = isPreviewSessionValid(token);
 
   if (pathname === "/access") {
-    if (!hasPreviewAccess) return NextResponse.next();
+    if (!hasPreviewAccess) return withoutStorage(NextResponse.next());
 
     const returnTo = safeReturnTo(request.nextUrl.searchParams.get("returnTo"));
-    return NextResponse.redirect(createPublicUrl(returnTo, request));
+    return withoutStorage(NextResponse.redirect(createPublicUrl(returnTo, request)));
   }
 
   if (hasPreviewAccess) {
-    return NextResponse.next();
+    return withoutStorage(NextResponse.next());
   }
 
   if (pathname.startsWith("/api/")) {
-    return NextResponse.json({ error: "HSF ERP preview access is required." }, { status: 401 });
+    return withoutStorage(
+      NextResponse.json({ error: "HSF ERP preview access is required." }, { status: 401 }),
+    );
   }
 
-  return accessRedirect(request);
+  return withoutStorage(accessRedirect(request));
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
+  matcher: ["/((?!_next/static/|_next/image$).*)"],
 };

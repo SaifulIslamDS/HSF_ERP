@@ -65,3 +65,6 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Verify built preview access over loopback
+        run: node --test scripts/preview-access-http.test.mjs

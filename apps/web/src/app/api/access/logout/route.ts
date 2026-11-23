@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { PREVIEW_ACCESS_COOKIE, createPublicUrl } from "@/lib/preview-access";
+import { PREVIEW_ACCESS_COOKIE, PREVIEW_NO_STORE, createPublicUrl } from "@/lib/preview-access";
 
 export function POST(request: NextRequest) {
   const response = NextResponse.redirect(createPublicUrl("/access", request), 303);
@@ -13,6 +13,6 @@ export function POST(request: NextRequest) {
     path: "/",
     maxAge: 0,
   });
-  response.headers.set("Cache-Control", "no-store");
+  response.headers.set("Cache-Control", PREVIEW_NO_STORE);
   return response;
 }

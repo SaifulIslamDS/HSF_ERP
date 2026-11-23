@@ -35,6 +35,7 @@ Optional:
 
 ```text
 HSF_ERP_ACCESS_GATE_ENABLED=true
+HSF_ERP_ACCESS_IDLE_MINUTES=30
 ```
 
 Never prefix these values with `NEXT_PUBLIC_`.
@@ -68,6 +69,11 @@ Static Next.js assets and branding files are allowed so the access screen can re
 The access verification and logout endpoints are also public by necessity.
 Other API routes receive `401` when the preview session is missing.
 
+When the gate is enabled, protected HTML, React Server Component responses,
+API responses, and gate redirects use `Cache-Control: private, no-store, max-age=0`.
+PIN verification and logout responses use the same policy. Public static assets
+retain their own caching policies.
+
 ## Session behavior
 
 - Server-side PIN comparison
@@ -76,8 +82,19 @@ Other API routes receive `401` when the preview session is missing.
 - Secure cookie in production
 - SameSite=Lax
 - 12-hour default lifetime
+- 30-minute browser idle timeout by default
+- Unset, blank, and nonnumeric timeout settings use the defaults. Numeric
+  overrides are bounded to 1–24 session hours and 1–1440 idle minutes.
+- Page rendering reads the idle setting from the running server. Restart the
+  server with the new environment and reload open tabs to apply a change.
 - PIN rotation invalidates existing preview sessions
 - Safe return to the originally requested internal route
+
+The browser tracks activity and submits logout when the idle timer expires.
+Logout clears the browser cookie. The server verifies token integrity and
+absolute expiration on protected requests, and PIN rotation invalidates old
+sessions. It does not track browser inactivity or revoke individual issued
+tokens on logout.
 
 ## Rate limiting
 
@@ -104,6 +121,13 @@ HSF_ERP_ACCESS_SESSION_HOURS=12
 ```
 
 Do not reuse the sample PIN in Netlify or production.
+
+After a production build, run `node --test scripts/preview-access-http.test.mjs`
+from the repository root to verify the actual loopback server headers, preview
+sign-in behavior, static asset caching, and runtime idle settings using
+generated test credentials. The GitHub Actions workflow runs this same suite
+after its production build. Browser viewport checks are separate. Local
+results do not establish deployed CDN or HTTPS behavior.
 
 ## Lock the preview session
 

@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export const PREVIEW_ACCESS_COOKIE = "hsf_erp_preview_access";
+export const PREVIEW_NO_STORE = "private, no-store, max-age=0";
 export const DEFAULT_PREVIEW_SESSION_HOURS = 12;
 export const DEFAULT_PREVIEW_IDLE_MINUTES = 30;
 
@@ -51,16 +52,28 @@ export function isPreviewGateConfigured(): boolean {
   return /^\d{6}$/.test(accessPin()) && isPreviewSigningSecretConfigured();
 }
 
+function previewDuration(value: string | undefined, fallback: number, maximum: number): number {
+  const trimmed = value?.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(maximum, Math.max(1, Math.floor(parsed)));
+}
+
 export function getPreviewSessionHours(): number {
-  const parsed = Number(process.env.HSF_ERP_ACCESS_SESSION_HOURS ?? "");
-  if (!Number.isFinite(parsed)) return DEFAULT_PREVIEW_SESSION_HOURS;
-  return Math.min(24, Math.max(1, Math.floor(parsed)));
+  return previewDuration(
+    process.env.HSF_ERP_ACCESS_SESSION_HOURS,
+    DEFAULT_PREVIEW_SESSION_HOURS,
+    24,
+  );
 }
 
 export function getPreviewIdleMinutes(): number {
-  const parsed = Number(process.env.HSF_ERP_ACCESS_IDLE_MINUTES ?? "");
-  if (!Number.isFinite(parsed)) return DEFAULT_PREVIEW_IDLE_MINUTES;
-  return Math.min(1440, Math.max(1, Math.floor(parsed)));
+  return previewDuration(
+    process.env.HSF_ERP_ACCESS_IDLE_MINUTES,
+    DEFAULT_PREVIEW_IDLE_MINUTES,
+    1440,
+  );
 }
 
 function signingSecret(): string {

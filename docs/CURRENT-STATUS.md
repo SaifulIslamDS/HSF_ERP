@@ -183,6 +183,22 @@ Still blocked/unverified: actual Git branch/tag, Node 24.18.0/pnpm 11.10.0 avail
 
 **Next task:** `docs/codex/NEXT-TASK.md` — only after blockers/approvals, G1 authenticated read-only COM vertical slice.
 
+## Phase 0D-R2 local preview correction candidate
+
+The local candidate applies a private, no-store response policy to the preview
+gate and restores the 12-hour session and 30-minute idle defaults for missing or
+blank configuration. The root layout reads preview settings at request time
+so the same runtime idle timeout applies on dashboard and module routes. The
+browser enforces idle logout, and the server enforces absolute token expiration.
+
+The CI workflow is configured to run the built-server HTTP suite after the build.
+The suite checks protected HTML and React Server Component responses, gate
+redirects, API responses, public static asset caching, and both default and
+runtime idle settings. The suite passed locally, along with Chrome checks on
+desktop, tablet, and mobile viewport samples. Hosted CI and deployed preview
+controls still need verification for this candidate, which remains pending
+review and release approval.
+
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.

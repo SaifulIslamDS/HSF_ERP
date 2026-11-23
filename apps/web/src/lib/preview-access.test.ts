@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createPreviewSessionToken,
+  getPreviewIdleMinutes,
+  getPreviewSessionHours,
   isPreviewGateConfigured,
   isPreviewSessionValid,
   isPreviewSigningSecretConfigured,
@@ -12,6 +14,35 @@ const ORIGINAL_ENV = { ...process.env };
 
 afterEach(() => {
   process.env = { ...ORIGINAL_ENV };
+});
+
+describe("preview duration configuration", () => {
+  it.each([
+    [undefined, 12, 30],
+    ["", 12, 30],
+    ["   \t", 12, 30],
+    ["nonnumeric", 12, 30],
+    ["Infinity", 12, 30],
+    [" 8 ", 8, 8],
+    ["8.9", 8, 8],
+    ["0", 1, 1],
+    ["1", 1, 1],
+    ["24", 24, 24],
+    ["25", 24, 25],
+    ["1440", 24, 1440],
+    ["1441", 24, 1440],
+  ])("parses %j as %i session hours and %i idle minutes", (value, hours, minutes) => {
+    if (value === undefined) {
+      delete process.env.HSF_ERP_ACCESS_SESSION_HOURS;
+      delete process.env.HSF_ERP_ACCESS_IDLE_MINUTES;
+    } else {
+      process.env.HSF_ERP_ACCESS_SESSION_HOURS = value;
+      process.env.HSF_ERP_ACCESS_IDLE_MINUTES = value;
+    }
+
+    expect(getPreviewSessionHours()).toBe(hours);
+    expect(getPreviewIdleMinutes()).toBe(minutes);
+  });
 });
 
 describe("preview access security configuration", () => {

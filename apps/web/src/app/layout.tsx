@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { connection } from "next/server";
 import type { ReactNode } from "react";
 import { PreviewAccessSignOut } from "@/components/preview-access-signout";
 import { getPreviewIdleMinutes, isPreviewGateEnabled } from "@/lib/preview-access";
@@ -22,7 +23,10 @@ export const viewport: Viewport = {
   colorScheme: "light",
 };
 
-export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
+export default async function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
+  // The preview settings must come from the running server, including on dashboard routes.
+  await connection();
+
   return (
     <html lang="en">
       <body>

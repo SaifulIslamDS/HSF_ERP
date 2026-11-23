@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import {
   PREVIEW_ACCESS_COOKIE,
+  PREVIEW_NO_STORE,
   createPreviewSessionToken,
   isPreviewGateConfigured,
   isSubmittedPinValid,
@@ -116,6 +117,6 @@ export async function POST(request: NextRequest) {
     maxAge: maxAgeSeconds,
     priority: "high",
   });
-  response.headers.set("Cache-Control", "no-store");
+  response.headers.set("Cache-Control", PREVIEW_NO_STORE);
   return response;
 }
