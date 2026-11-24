@@ -202,6 +202,22 @@ test("public branding, hashed static assets, and health remain available", async
   assert.equal((await health.json()).status, "ok");
 });
 
+test("the normal web build leaves COM auth and functional profile wiring disabled", async () => {
+  const callback = await request("/auth/com/callback?code=synthetic-probe", {
+    headers: { Cookie: session },
+  });
+  assertNoStorage(callback, 404, "unregistered COM callback");
+  assert.equal(callback.headers.has("set-cookie"), false);
+
+  const profile = await request("/administration/organization-profile", {
+    headers: { Cookie: session },
+  });
+  assertNoStorage(profile, 200, "existing profile blueprint");
+  const html = await profile.text();
+  assert.ok(html.includes("All information displayed is synthetic"));
+  assert.ok(!html.includes("Synthetic COM Head Office profile for integration testing."));
+});
+
 test("safe fallback, logout, and throttled sign-in prohibit storage", async () => {
   const external = await submit(pin, "https://outside.example/");
   assertNoStorage(external, 303, "unsafe return");

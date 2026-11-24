@@ -213,6 +213,17 @@ changes or migrations were performed. Production roles, audit policy, and
 pilot activation remain pending the decisions in
 `docs/product/OPEN-PRODUCT-DECISIONS.md`.
 
+## G1 local Supabase and COM web candidate
+
+The local web candidate adds a Supabase SSR adapter, Google PKCE callback and
+logout boundaries, and a server-only loader and view for the COM profile.
+Local mock-provider tests exercise the SDK and read-only response handling.
+There is no routing registration for the new web boundary. The management
+preview and normal NestJS API retain their existing routes. Staging
+provisioning, live identity, persistent grants and audit, migrations, and pilot
+activation require separate approval. See
+`docs/codex/COM-PILOT-STAGING-CHECKLIST.md`.
+
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.
