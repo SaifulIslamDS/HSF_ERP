@@ -196,8 +196,8 @@ The suite checks protected HTML and React Server Component responses, gate
 redirects, API responses, public static asset caching, and both default and
 runtime idle settings. The suite passed locally, along with Chrome checks on
 desktop, tablet, and mobile viewport samples. Hosted CI and deployed preview
-controls still need verification for this candidate, which remains pending
-review and release approval.
+controls are distinct gates. Hosted CI later passed for Phase 0D-R2;
+production CDN and HTTPS behavior were not verified here.
 
 ## G1-I1 local synthetic authorization candidate
 
@@ -224,10 +224,18 @@ provisioning, live identity, persistent grants and audit, migrations, and pilot
 activation require separate approval. See
 `docs/codex/COM-PILOT-STAGING-CHECKLIST.md`.
 
+## G1-I3A authorization readiness
+
+G1-I3A reviewed the accepted preview and COM auth baseline, and added a
+local SDK regression for refresh-cookie persistence. The proposed staging
+checklist records the remaining identity, durable authorization, audit,
+hosting and recovery gates. The existing HSF-owned Supabase project is
+reserved for future live use. The 3 December 2026 COM read-only pilot
+target remains conditional on recorded approvals and staging evidence.
+
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.
 
-The next step is management review of the complete responsive UI and approval of
-one small functional vertical slice. Future work should connect functionality to
-the existing interface incrementally rather than rebuilding the entire UI.
+The next step is approval of the minimum COM persistence contract and one
+read-only authorization adapter. Staging activation is a separate gate.

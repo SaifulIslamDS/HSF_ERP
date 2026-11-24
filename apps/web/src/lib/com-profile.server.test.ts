@@ -157,7 +157,7 @@ describe("COM web boundary", () => {
   });
 });
 
-it("exercises the actual Supabase SSR SDK against mocked PKCE, JWKS and logout endpoints", async () => {
+it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout", async () => {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = {
     ...publicKey.export({ format: "jwk" }),
@@ -175,19 +175,34 @@ it("exercises the actual Supabase SSR SDK against mocked PKCE, JWKS and logout e
     created_at: "2026-11-23T00:00:00Z",
   };
   const exp = Math.floor(Date.now() / 1000) + 3600;
-  const tokenBody = [
-    encode({ alg: "RS256", kid: jwk.kid, typ: "JWT" }),
-    encode({
-      iss: config.supabaseOrigin + "/auth/v1",
-      aud: "authenticated",
-      sub: user.id,
-      role: "authenticated",
-      is_anonymous: false,
-      exp,
-    }),
-  ].join(".");
-  const accessToken =
-    tokenBody + "." + sign("RSA-SHA256", Buffer.from(tokenBody), privateKey).toString("base64url");
+  function issueSession(expiresAt: number, refreshToken: string) {
+    const tokenBody = [
+      encode({ alg: "RS256", kid: jwk.kid, typ: "JWT" }),
+      encode({
+        iss: config.supabaseOrigin + "/auth/v1",
+        aud: "authenticated",
+        sub: user.id,
+        role: "authenticated",
+        is_anonymous: false,
+        exp: expiresAt,
+      }),
+    ].join(".");
+    return {
+      access_token:
+        tokenBody +
+        "." +
+        sign("RSA-SHA256", Buffer.from(tokenBody), privateKey).toString("base64url"),
+      refresh_token: refreshToken,
+      token_type: "bearer",
+      expires_in: 3600,
+      expires_at: expiresAt,
+      user,
+    };
+  }
+  const initial = issueSession(exp, "synthetic-refresh");
+  const renewed = issueSession(exp + 3600, "synthetic-renewed-refresh");
+  let expectedAccessToken = initial.access_token;
+  let refreshes = 0;
 
   const jar = new Map<string, string>();
   const protectedWrites: boolean[] = [];
@@ -201,26 +216,29 @@ it("exercises the actual Supabase SSR SDK against mocked PKCE, JWKS and logout e
     expect(request.redirect).toBe("error");
     switch (url.origin + url.pathname) {
       case config.supabaseOrigin + "/auth/v1/token": {
-        const body = (await request.json()) as { auth_code?: string; code_verifier?: string };
+        const body = (await request.json()) as {
+          auth_code?: string;
+          code_verifier?: string;
+          refresh_token?: string;
+        };
+        if (url.searchParams.get("grant_type") === "refresh_token") {
+          expect(body.refresh_token === initial.refresh_token).toBe(true);
+          expectedAccessToken = renewed.access_token;
+          refreshes++;
+          return Response.json(renewed);
+        }
         const challenge = createHash("sha256")
           .update(body.code_verifier ?? "")
           .digest("base64url");
         expect(body.auth_code === "mock-code" && challenge === firstChallenge).toBe(true);
-        return Response.json({
-          access_token: accessToken,
-          refresh_token: "synthetic-refresh",
-          token_type: "bearer",
-          expires_in: 3600,
-          expires_at: exp,
-          user,
-        });
+        return Response.json(initial);
       }
       case config.supabaseOrigin + "/auth/v1/.well-known/jwks.json":
         return Response.json({ keys: [jwk] });
       case config.supabaseOrigin + "/auth/v1/logout":
         return new Response(null, { status: 204 });
       case config.apiOrigin + apiPath:
-        expect(request.headers.get("authorization") === "Bearer " + accessToken).toBe(true);
+        expect(request.headers.get("authorization") === "Bearer " + expectedAccessToken).toBe(true);
         return Response.json(profile, { headers: { "Cache-Control": noStore } });
       default:
         throw new Error("Unexpected mock provider request");
@@ -277,6 +295,18 @@ it("exercises the actual Supabase SSR SDK against mocked PKCE, JWKS and logout e
   const read = () => run(page, async (access) => Response.json(await access.loadProfile()));
   expect(await (await read()).json()).toMatchObject({ state: "allowed" });
   expect(calls).toContain(config.supabaseOrigin + "/auth/v1/.well-known/jwks.json");
+  const clock = vi.spyOn(Date, "now").mockReturnValue((exp + 1) * 1000);
+  try {
+    const refreshed = await read();
+    expect(refreshed.cookies.getAll().length).toBeGreaterThan(0);
+    expect(refreshed.headers.get("pragma")).toBe("no-cache");
+    expect(await refreshed.json()).toMatchObject({ state: "allowed" });
+    // The next request uses the persisted session without spending the refresh token again.
+    expect(await (await read()).json()).toMatchObject({ state: "allowed" });
+    expect(refreshes).toBe(1);
+  } finally {
+    clock.mockRestore();
+  }
   expect(protectedWrites.length).toBeGreaterThan(0);
   expect(protectedWrites.every(Boolean)).toBe(true);
   const logout = action("/auth/com/logout");
