@@ -2,7 +2,7 @@
 
 **Current version:** `v0.1.6`  
 **Stage:** Complete Management UI Blueprint; Functional Implementation Pending  
-**Last updated:** 12 September 2026
+**Last updated:** 25 November 2026
 
 ## Completed
 
@@ -233,9 +233,60 @@ hosting and recovery gates. The existing HSF-owned Supabase project is
 reserved for future live use. The 3 December 2026 COM read-only pilot
 target remains conditional on recorded approvals and staging evidence.
 
+## G1-I3B local persistence candidate
+
+The Prisma schema adds provider identity links, operational units and their
+location relationships, exact scope grants, a disabled-by-default route
+release and minimal authorization audit. A Prisma-backed store reads
+authorization and commits the audit in one transaction before the test-only
+NestJS module can return a synthetic profile. Mocked storage and loopback HTTP
+tests cover the adapter and guard.
+
+The ordinary API leaves the profile route unregistered. The ordinary web
+build leaves the functional auth handlers unregistered. This local candidate
+has no deployment or release approval. The 3 December target remains
+conditional.
+
+## G1-I3C disposable PostgreSQL acceptance
+
+The COM candidate passed the reviewed baseline bootstrap and corrected delta
+on one loopback-only PostgreSQL 17.12 instance with synthetic data. Real
+storage checks covered tenant and scope constraints, immutable identity,
+append-only audit, restricted database roles, audit commit failure,
+concurrent revocation, release disablement, restart, and backup and restore.
+The runtime template now grants the two required internal Prisma keys. The
+store sets UTC before reading database timestamps. The disposable instance
+was stopped. No external environment was changed.
+
+The proposed Cashbook-first operational pilot is a separate workstream
+requiring approved requirements, financial authority and release scope. See
+the [Cashbook pilot proposal](codex/CASHBOOK-FIRST-PILOT-PROPOSAL.md).
+
+## G1-I3R review and G1-I3S regression candidate
+
+Independent G1-I3R review accepted the G1-I3B source within its synthetic
+scope and the recorded G1-I3C disposable PostgreSQL evidence. G1-I3S adds a
+[repository regression runner](codex/COM-POSTGRES-REGRESSION.md), a
+compiled COM API check in the proposed CI workflow and a
+[migration governance proposal](codex/MIGRATION-GOVERNANCE-PROPOSAL.md).
+The first G1-I3S run passed 30 PostgreSQL checks and stopped at a
+test-harness credential mapping error before the HTTP and recovery checks.
+The mapping was corrected and initially checked offline.
+
+## G1-I3S-R1 fresh regression
+
+On 25 November 2026, all 44 cases passed in one fresh PostgreSQL 17.12
+loopback execution. The corrected role mapping worked through the real API
+test path. The run observed 1,524 ms for the statement timeout, 502 ms for
+transaction acquisition, and an expired interactive transaction at the
+2,263 ms probe of its 2,000 ms budget. Restart, restore and audit protections
+passed. The listener and temporary cluster were removed. See the
+[runbook and per-case results](codex/COM-POSTGRES-REGRESSION.md).
+
+Hosted staging, remote publication and operational activation remain
+unauthorized. The Cashbook-first operational sequence has a separate
+requirement and roadmap review under OPD-026 and OPD-028.
+
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.
-
-The next step is approval of the minimum COM persistence contract and one
-read-only authorization adapter. Staging activation is a separate gate.

@@ -1,6 +1,6 @@
 # COM read-only pilot readiness checklist
 
-**Status:** Proposed implementation and acceptance plan, reviewed 24 November 2026. The 3 December 2026 target remains conditional. Scope is one organization
+**Status:** G1-I3C disposable PostgreSQL acceptance passed on 24 November 2026. The 3 December 2026 target remains conditional. Scope is one organization
 profile for 4–10 individually authorized Head Office readers.
 
 ## Verified implementation and remaining risks
@@ -10,39 +10,108 @@ profile for 4–10 individually authorized Head Office readers.
 | Web identity      | Server-only Supabase SSR adapter; same-origin POST for Google start and logout; fixed HTTPS callback and profile destination; PKCE verifier tied to one SDK flow ID; no-store and no-referrer. Uses the session token only after SDK claim verification, configured issuer, authenticated type and subject checks. | No auth routes are registered. The approved staging project must exercise the actual Google redirect, cookie scoping, Site URL and flow ID round trip. The web verifies the issuer and leaves the authoritative audience check to NestJS. Neither layer currently enforces a pilot MFA assurance level.                                                                |
 | NestJS identity   | Test-only G1-I1 verifies issuer, audience, expiry, subject, user type and RS256 against an injected static JWKS. Rejects unknown key IDs and unsupported algorithms. The ordinary API has no profile route.                                                                                                        | Approve and verify the project's exact issuer, audience and asymmetric signing mode. Use RS256 only if the selected key matches. For a different algorithm, separately review and test support before use. Pin trusted key discovery to the approved issuer, bound cache staleness and unknown-key refresh, and test overlap, key retirement and outage.               |
 | Session lifecycle | One SSR client per request. Next.js wrapper preserves SDK cookie updates and emits no-store responses. Local mock tests cover exchange, refresh-cookie persistence and logout. Cookies are Secure, HttpOnly, SameSite=Lax and separate from the preview PIN.                                                       | Any staged binding must use the writable response wrapper. Confirm functional inactivity, signing-key rotation, refresh races, older access token behavior, and logout with the real provider. Successful provider logout clears the browser session and revokes its refresh token, but JWT verification alone may accept an already issued access token until expiry. |
-| Scope and audit   | Synthetic issuer/subject lookup, exact organization/unit/location and permission checks, test release state, and in-memory decision audit. A required allow-audit failure returns 503 with no profile. The profile loader sends no browser role/scope values and currently accepts only synthetic data.            | No durable identity links, assignments, route release state or pilot audit exist. Approve exact scope and fields, persistence, retention and offboarding before any live read. The PIN only gates the preview and conveys no business permissions.                                                                                                                     |
+| Scope and audit   | The local Prisma store reads the immutable issuer/subject link, exact active grant and test release in one transaction with the required allow audit. The adapter and test-only API passed on disposable PostgreSQL with synthetic fixtures.                                                                       | Review the target environment and approve the constraints, privileges, fields, scope, retention and offboarding before any shared application. The preview PIN conveys no business permissions.                                                                                                                                                                        |
 
 [ADR-0005](../decisions/ADR-0005-supabase-auth-and-postgresql-hosting.md) ·
 [Supabase JWT signing keys](https://supabase.com/docs/guides/auth/signing-keys) ·
 [Supabase session and logout semantics](https://supabase.com/docs/guides/auth/sessions)
 
-## Minimum persistence proposal
+## Local persistence candidate
 
-The Prisma schema currently has Organization, User, Role, Permission,
-UserRole, RolePermission, Project and Location models and a general AuditEvent.
-Single-column joins do not enforce all cross-organization invariants. User
-has no provider subject link, and Location may have no Project. The tracked
-migrations directory contains only its placeholder. This is schema inspection,
-with no assertion about any live database.
+The Prisma source adds an external identity link, an organizational unit and
+location relationship, a scoped COM grant, an environment-specific route
+release, and a minimal decision audit. The existing organization, user, role,
+permission, role assignment and location are reused. The general AuditEvent
+requires an organization and permits arbitrary before/after payloads, so it
+cannot represent an unaffiliated denial with the same minimal contract.
 
-| Record                         | Proposed minimum and constraints                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity link                  | Link a verified, allowlisted issuer and immutable Supabase subject to one local User. Unique constraint on (issuer, subject), and an index on local user for offboarding. Retain revoked links to prevent silent reassignment. Require an active link, user and organization. Never resolve by email or provider metadata.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| COM scope and permission grant | Represent COM as an organization unit. Reuse Role and Permission and bind this explicitly approved read permission to one account and exact COM unit and Head Office location. Composite foreign keys or equivalent database constraints must enforce the same organization for account, role, unit and location and an approved unit-to-location relationship. Do not combine grants from different scopes or use UserProjectAccess as a substitute for COM membership. Add a scoped lookup index on organization, user, unit and location, enforce unique grant identity and a validity check (end after start), and preserve revoke actor and timestamp. Deny inactive role, scope, grant or account, expired rows, missing links, and broken associations. |
-| Profile release state          | One server-owned row per environment, organization and route, scoped to the approved unit and location. Unique key on environment/organization/route, exact scope linkage, deny-by-default state, activation metadata and a disable switch. Only an explicitly approved pilot state can permit the read. A UI visibility flag does not grant access.                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Minimal decision audit         | Append event ID, UTC time, action, allow/deny, coarse reason and correlation ID. Include internal actor/organization/scope IDs only when known and allowed. Use nullable identity context for unaffiliated denials. The existing AuditEvent requires an organization and lacks typed outcome and correlation fields, so review a dedicated minimal record or a compatible extension. Index timestamp, organization/time and correlation. Give runtime credentials insert-only audit access; limit reads and approved retention to dedicated roles. Never persist JWTs, PINs, email, request headers, payloads or profiles.                                                                                                                                     |
+The [migration proposal](COM-PROFILE-MIGRATION-PROPOSAL.md) is a
+delta against the accepted G1-I3A schema. The tracked Prisma migrations
+directory has only its placeholder. The proposal includes immutability,
+append-only triggers and a role privilege template. A request uses a fresh
+repeatable-read transaction with UTC timestamp reads. A revocation
+committed before the next request takes its snapshot denies that request.
+An in-flight request can still complete under an earlier snapshot if its
+audit commits. Database access uses a 500 ms transaction acquisition budget,
+a 2 s interactive transaction budget and a 1.5 s statement timeout. Verify
+acquisition, network stalls and failure signaling with the actual driver.
 
-Authorize from a fresh, consistent snapshot each request. A committed
-suspension, revoke or release disable must deny the next request, even with a
-still-valid provider token. For a successful read, commit the required audit
-event before sending data. Use generic 401 for invalid identity, 403 for a
-valid identity without access and 503 if authorization infrastructure or the
-required allow-audit write fails. A failed denial write must still deny and
-signal an operational fault without dumping request data. Review bounded
-timeouts and safe alerting. Proposed separation of duties keeps grant/release
-approval separate from the requester and keeps readers out of grant, release,
-audit administration and exports. HSF must approve the actual workflow and
-retention policy.
+The API returns 401 for invalid identity, 403 for valid but unauthorized
+identity and 503 for lookup or required allow-audit failure. A denial never
+opens access when its audit fails. A fixed operational warning reports the
+failure without logging a token, claim, request or profile. Independent
+readers, grant/release operators and audit reviewers remain a proposed
+separation of duties pending approval. No audit retention period is set.
+
+After a local build, run `node --test scripts/com-profile-persistence-built.test.mjs`
+to verify the compiled NestJS and store composition with mocked transactions
+and confirm the ordinary API starts without database configuration.
+
+## Disposable database acceptance evidence
+
+On 24 November 2026, the reviewed bootstrap and delta passed in one
+loopback-only PostgreSQL 17.12 cluster. The live catalog matched the
+Prisma-managed schema. Actual database tests passed for identity uniqueness
+and immutability, cross-organization and unit/location foreign keys,
+grant validity, release defaults, audit append-only behavior, and narrow
+runtime access. The Prisma runtime needed internal identity and grant ID
+read access and a transaction-local UTC timezone. Runtime still could
+neither read audit rows nor edit the access controls.
+
+Real Prisma-backed HTTP tests verified commit-before-response, a deferred
+allow-audit commit failure, denial on audit outage, a same-token denial
+after a concurrent revoke, and release disablement. Under controlled
+contention, the observed statement and acquisition timeouts were 1,551 ms
+and 513 ms. Removing schema usage denied an already-open runtime pool.
+Removing database CONNECT denied a new runtime connection. A restart and
+restore into a second database in the same cluster preserved the synthetic
+records and demonstrated restored audit mutation protection. The instance
+was stopped. Shared infrastructure, live provider sessions and operational
+disaster recovery still require their own acceptance.
+
+The corrected G1-I3S-R1 runner passed all 44 cases in a single fresh
+PostgreSQL 17.12 loopback execution on 25 November 2026. The rerun also
+proved the overall Prisma interactive transaction expiry. The listener
+and cluster storage were removed. The [regression runbook](COM-POSTGRES-REGRESSION.md)
+records both the earlier harness failure and the passing fresh run.
+
+## Disposable database acceptance procedure
+
+Use the [repository regression runner](COM-POSTGRES-REGRESSION.md) for an
+authorized repeat. Its instructions distinguish manual setup from
+automated DDL, privilege, HTTP, timeout, and recovery checks.
+
+1. Review the proposal and target the exact accepted baseline. Authorize a
+   disposable PostgreSQL instance bound to loopback, with dedicated secrets,
+   an explicit target/port guard, no institutional network access or data,
+   and separate owner/migrator, synthetic fixture writer, runtime and
+   auditor roles. Use only synthetic records.
+2. Export the accepted baseline schema to a temporary file. Generate the
+   bootstrap offline with
+   `pnpm --filter @hsf/database exec prisma migrate diff --from-empty --to-schema <baseline.prisma> --script`.
+   Review it and the SQL block in the proposal. Apply both in order with
+   `psql -X -v ON_ERROR_STOP=1 -f <reviewed-file>` against the confirmed
+   disposable target. Set up the minimum runtime SELECT and audit INSERT
+   privileges and check for inherited access.
+3. Attempt duplicate and reassigned identities, update/delete/truncate,
+   cross-organization links, unregistered unit/location pairs, invalid grant
+   windows, incomplete revocation/activation and a production test-state
+   release. Verify the runtime role cannot read or tamper with audit or
+   modify any grant or release. Verify audit column/query privileges,
+   trigger enforcement and statements using the real Prisma adapter.
+4. Run the loopback API using the real Prisma store with disposable data.
+   Use separate transactions for revocation, release disable, audit
+   denial/commit outage, lock timeout and committed-audit readback. Test
+   in-flight snapshot semantics, next-request denial and persistence across
+   restart. Confirm omitted credentials, wrong scope and forbidden methods
+   still disclose no profile.
+5. Prove disablement and restore on a separately designated disposable
+   target. A failed application before COMMIT should roll back atomically.
+   After commit, prefer disabling the release and removing runtime access.
+   Any destructive rollback would erase history and needs an approved,
+   tested recovery plan. Preservation, restore authority, disposal and
+   retention remain explicit sign-offs. Revoke temporary access and tear
+   down the authorized instance after recording sanitized evidence.
 
 ## Hosting and approval gates
 
@@ -54,12 +123,21 @@ retention policy.
    web/API origins, provider project, Google client and secret stores.
    Reserve the existing HSF-owned Supabase project for future live use.
    If isolation is unavailable, keep testing local. Approve backup/restore
-   ownership, a tested disable/rollback path, and separate migration and
-   least-privilege runtime credentials. The web SSR adapter accepts only
-   the publishable key. Google OAuth secret stays in the provider configuration.
-2. **Access owner — OPD-023.** Approve Google invitation/creation restrictions,
+   ownership for encrypted backups, a verified disable and rollback path,
+   and separate migration, runtime, provisioning and audit credentials.
+   Review exposed Supabase schemas, Data API restrictions, and public,
+   default and effective role privileges on the exact approved staging
+   target. The web SSR adapter accepts only the publishable key. Google
+   OAuth secret stays in the provider configuration.
+2. **Access owner — OPD-023.** Approve and verify Google-only authentication,
+   no public self-registration, a private server-only Netlify email
+   allowlist and provider-side prevention of unauthorized enrollment.
+   Require immutable issuer/subject linkage and persistent API authorization
+   independent of the email allowlist. Approve
    bootstrap and recovery operators, MFA assurance, acceptable inactivity and
-   bearer-revocation semantics, issuer/audience/signing mode and key rotation.
+   bearer-revocation semantics, issuer/audience/signing mode and trusted
+   key discovery and rotation. Verify MFA assurance, inactivity and logout
+   behavior on the server.
    Set the Google redirect to the approved Supabase Auth callback and configure
    the staging Site URL and exact web `/auth/com/callback`. Verify the
    `sb_flow_id` survives without wildcard redirects. Redact callback queries,
@@ -71,6 +149,7 @@ retention policy.
    role/permission, organization/unit/Head Office IDs, minimal field set,
    named cohort within the 4–10 limit, activation owner, separation of duties,
    audit failure/retention/oversight and the dated COM-first scope record.
+   Approve exact staging environment binding and a staging-only release state.
    Approve schema changes and each migration separately. Keep private records
    and cohort lists outside this public repository.
 
@@ -81,16 +160,26 @@ Existing staging and production configurations were not queried.
 
 ## G1-I3 sequence and acceptance
 
-1. Review the persistence and trust contract, confirm decision owners and
-   approve an isolated environment. Only after separate authorization, prepare
-   the reviewed schema and migration, exercise it on isolated storage, and
-   prove that its down/recovery plan preserves access controls and audits.
-2. Bind the prepared web handlers and a durable API adapter in the approved
-   staging composition only. Keep the draft module disabled by default and
-   preserve the preview PIN. Keep test fixtures out of the normal API.
-3. Run the matrix below on one exact staging build. Record evidence and owner
-   sign-off before separate production approval. If any gate is missing on
-   3 December, keep functional production access disabled.
+1. Retain the accepted G1-I3R source and disposable database evidence.
+   Review the reproducible acceptance and [migration proposal](MIGRATION-GOVERNANCE-PROPOSAL.md)
+   before authorizing an exact staging target.
+2. After separate staging approval, bind the prepared web handlers and the
+   reviewed API store in a staging composition. Preserve the preview PIN.
+   Keep synthetic handlers out of the ordinary applications.
+3. Run the matrix below on one exact staging build. Record evidence and
+   owner sign-off before separate production approval. If a gate is missing
+   on 3 December, keep functional production access disabled.
+
+External identity revocation is immutable under the tested SQL trigger.
+Scoped grant revocation currently depends on controlled provisioning
+privileges and has a different lifecycle. Approve and audit grant
+issuance, suspension, expiry, revocation and reauthorization before
+introducing administration CRUD.
+
+Before any push, have the authorized Netlify owner confirm the linked
+repository, production branch, build status and auto-publishing status.
+The tracked build publishes Next.js to `apps/web/.next`. Account-level
+deployment controls are independent of the GitHub validation workflow.
 
 | Case                                                                                                  | Local evidence                                                                          | Required staged result                                                                                                                                                                                   |
 | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

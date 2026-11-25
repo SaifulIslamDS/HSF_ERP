@@ -7,6 +7,7 @@ import { AppModule } from "../../app.module.js";
 import {
   SyntheticOrganizationProfileModule,
   type ProfileAuditEvent,
+  type ProfileDecisionStore,
 } from "./organization-profile.module.js";
 import {
   organizationProfilePermission,
@@ -53,35 +54,46 @@ let account: ProfileAccount | null;
 let release: Awaited<ReturnType<ProfileAccessSource["findRelease"]>>;
 let events: ProfileAuditEvent[];
 let auditFailure: boolean;
+let lookupFailure: boolean;
+let commitFailure: boolean;
 let app: INestApplication;
 let origin: string;
 
 const options = {
   trust,
   scope,
-  source: {
-    findAccount(identity: { issuer: string; subject: string }) {
-      return Promise.resolve(
-        identity.issuer === issuer && identity.subject === subject ? account : null,
-      );
+  store: {
+    async inSnapshot(work) {
+      const snapshotAccount = account;
+      const snapshotRelease = release;
+      const staged: ProfileAuditEvent[] = [];
+      const result = await work({
+        findAccount(identity) {
+          if (lookupFailure) return Promise.reject(new Error("synthetic lookup outage"));
+          return Promise.resolve(
+            identity.issuer === issuer && identity.subject === subject ? snapshotAccount : null,
+          );
+        },
+        findRelease(requestedScope) {
+          return Promise.resolve(
+            requestedScope.organizationId === scope.organizationId &&
+              requestedScope.unitId === scope.unitId &&
+              requestedScope.locationId === scope.locationId
+              ? snapshotRelease
+              : null,
+          );
+        },
+        record(event) {
+          if (auditFailure) return Promise.reject(new Error("synthetic audit outage"));
+          staged.push(event);
+          return Promise.resolve();
+        },
+      });
+      if (commitFailure) throw new Error("synthetic commit outage");
+      events.push(...staged);
+      return result;
     },
-    findRelease(requestedScope: typeof scope) {
-      return Promise.resolve(
-        requestedScope.organizationId === scope.organizationId &&
-          requestedScope.unitId === scope.unitId &&
-          requestedScope.locationId === scope.locationId
-          ? release
-          : null,
-      );
-    },
-  },
-  audit: {
-    record(event: ProfileAuditEvent) {
-      if (auditFailure) return Promise.reject(new Error("synthetic audit outage"));
-      events.push(event);
-      return Promise.resolve();
-    },
-  },
+  } satisfies ProfileDecisionStore,
 };
 
 function token(
@@ -139,6 +151,7 @@ function expectDecision(
     reason,
     correlationId: response.headers.get("x-correlation-id"),
     ...(known ? { actorId: account?.id, organizationId: account?.organizationId } : {}),
+    ...(decision === "allow" ? { unitId: scope.unitId, locationId: scope.locationId } : {}),
   });
   expect(response.headers.get("x-correlation-id")).toMatch(/^[0-9a-f-]{36}$/);
 }
@@ -162,6 +175,8 @@ beforeEach(() => {
   release = "test-approved";
   events = [];
   auditFailure = false;
+  lookupFailure = false;
+  commitFailure = false;
 });
 
 describe("COM organization profile over NestJS HTTP", () => {
@@ -252,6 +267,19 @@ describe("COM organization profile over NestJS HTTP", () => {
     expectDecision(response, "deny", "access_denied", true);
   });
 
+  it("does not combine a matching scope with a permission from another grant", async () => {
+    account = {
+      ...activeAccount,
+      assignments: [
+        { ...assignment, permissions: [] },
+        { ...assignment, locationId: "another-location" },
+      ],
+    };
+    const response = await request();
+    expectPrivate(response, 403);
+    expectDecision(response, "deny", "access_denied", true);
+  });
+
   it("returns only the synthetic fields and records one privacy-safe allow event", async () => {
     const bearer = token({ email: "synthetic@example.invalid" });
     const response = await request(bearer);
@@ -267,10 +295,29 @@ describe("COM organization profile over NestJS HTTP", () => {
     expect(JSON.stringify(events)).not.toContain("synthetic@example.invalid");
   });
 
-  it("denies the next request after assignment revocation with the same token", async () => {
+  it.each([
+    [
+      "grant revocation",
+      () => {
+        account = { ...activeAccount, assignments: [] };
+      },
+    ],
+    [
+      "account suspension",
+      () => {
+        account = { ...activeAccount, status: "suspended" };
+      },
+    ],
+    [
+      "release disablement",
+      () => {
+        release = "disabled";
+      },
+    ],
+  ] as const)("denies the next request after %s with the same token", async (_, revoke) => {
     const bearer = token();
     expectPrivate(await request(bearer), 200);
-    account = { ...activeAccount, assignments: [] };
+    revoke();
     expectPrivate(await request(bearer), 403);
     expect(events.map(({ decision }) => decision)).toEqual(["allow", "deny"]);
   });
@@ -286,6 +333,25 @@ describe("COM organization profile over NestJS HTTP", () => {
   it("preserves denial when the audit sink is unavailable", async () => {
     auditFailure = true;
     expectPrivate(await request(null), 401);
+    release = "disabled";
+    expectPrivate(await request(), 403);
+    expect(events).toHaveLength(0);
+  });
+
+  it("returns a generic 503 on authorization lookup failure", async () => {
+    lookupFailure = true;
+    const response = await request();
+    expectPrivate(response, 503);
+    expect(await response.json()).toEqual({ statusCode: 503, message: "Service Unavailable" });
+    expectDecision(response, "deny", "access_unavailable");
+  });
+
+  it("withholds profile data if an allow audit insert never commits", async () => {
+    commitFailure = true;
+    const response = await request();
+    expectPrivate(response, 503);
+    expect(await response.json()).toEqual({ statusCode: 503, message: "Service Unavailable" });
+    expect(events).toHaveLength(0);
   });
 
   it("exposes no mutation, export, approval, configuration or unprefixed route", async () => {

@@ -43,12 +43,13 @@ model Organization {
   createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  users       User[]
-  roles       Role[]
-  projects    Project[]
-  locations   Location[]
-  fiscalYears FiscalYear[]
-  auditEvents AuditEvent[]
+  users            User[]
+  roles            Role[]
+  projects         Project[]
+  locations        Location[]
+  fiscalYears      FiscalYear[]
+  auditEvents      AuditEvent[]
+  operationalUnits OperationalUnit[]
 
   @@map("organizations")
 }
@@ -65,12 +66,17 @@ model User {
   createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  roles          UserRole[]
-  projectAccess  UserProjectAccess[]
-  locationAccess UserLocationAccess[]
-  auditEvents    AuditEvent[]
+  organization          Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  roles                 UserRole[]
+  projectAccess         UserProjectAccess[]
+  locationAccess        UserLocationAccess[]
+  auditEvents           AuditEvent[]
+  externalIdentities    ExternalIdentity[]
+  comProfileGrants      ComProfileGrant[]    @relation("ComProfileGrantee")
+  comProfileRevocations ComProfileGrant[]    @relation("ComProfileGrantRevoker")
+  comProfileReleases    ComProfileRelease[]
 
+  @@unique([organizationId, id])
   @@unique([organizationId, email])
   @@index([organizationId, status])
   @@map("users")
@@ -87,10 +93,12 @@ model Role {
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  users        UserRole[]
-  permissions  RolePermission[]
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  users            UserRole[]
+  permissions      RolePermission[]
+  comProfileGrants ComProfileGrant[]
 
+  @@unique([organizationId, id])
   @@unique([organizationId, code])
   @@map("roles")
 }
@@ -114,8 +122,9 @@ model UserRole {
   validTo    DateTime? @map("valid_to") @db.Timestamptz(6)
   assignedBy String?   @map("assigned_by") @db.Uuid
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role             Role              @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  comProfileGrants ComProfileGrant[]
 
   @@id([userId, roleId])
   @@map("user_roles")
@@ -165,12 +174,14 @@ model Location {
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  project      Project?             @relation(fields: [projectId], references: [id], onDelete: SetNull)
-  parent       Location?            @relation("LocationTree", fields: [parentId], references: [id], onDelete: Restrict)
-  children     Location[]           @relation("LocationTree")
-  userAccess   UserLocationAccess[]
+  organization     Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  project          Project?                  @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  parent           Location?                 @relation("LocationTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children         Location[]                @relation("LocationTree")
+  userAccess       UserLocationAccess[]
+  operationalUnits OperationalUnitLocation[]
 
+  @@unique([organizationId, id])
   @@unique([organizationId, code])
   @@index([parentId])
   @@map("locations")
@@ -259,4 +270,133 @@ model AuditEvent {
   @@index([entityType, entityId, createdAt])
   @@index([organizationId, createdAt])
   @@map("audit_events")
+}
+
+enum ComProfileEnvironment {
+  ISOLATED_TEST
+  STAGING
+  PRODUCTION
+}
+
+enum ComProfileReleaseState {
+  DISABLED
+  TEST_APPROVED
+}
+
+enum ComProfileAuditDecision {
+  ALLOW
+  DENY
+}
+
+enum ComProfileAuditReason {
+  AUTHORIZED
+  INVALID_IDENTITY
+  ACCESS_DENIED
+  ACCESS_UNAVAILABLE
+}
+
+model ExternalIdentity {
+  id             String    @id @default(uuid()) @db.Uuid
+  issuer         String
+  subject        String
+  organizationId String    @map("organization_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([issuer, subject])
+  @@index([organizationId, userId])
+  @@map("external_identities")
+}
+
+model OperationalUnit {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  code           String
+  status         RecordStatus @default(INACTIVE)
+
+  organization Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  locations    OperationalUnitLocation[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, code])
+  @@map("operational_units")
+}
+
+model OperationalUnitLocation {
+  organizationId String       @map("organization_id") @db.Uuid
+  unitId         String       @map("unit_id") @db.Uuid
+  locationId     String       @map("location_id") @db.Uuid
+  status         RecordStatus @default(INACTIVE)
+
+  unit     OperationalUnit     @relation(fields: [organizationId, unitId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  location Location            @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  grants   ComProfileGrant[]
+  releases ComProfileRelease[]
+
+  @@id([organizationId, unitId, locationId])
+  @@index([organizationId, locationId])
+  @@map("operational_unit_locations")
+}
+
+model ComProfileGrant {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  userId         String       @map("user_id") @db.Uuid
+  roleId         String       @map("role_id") @db.Uuid
+  unitId         String       @map("unit_id") @db.Uuid
+  locationId     String       @map("location_id") @db.Uuid
+  status         RecordStatus @default(INACTIVE)
+  validFrom      DateTime     @default(now()) @map("valid_from") @db.Timestamptz(6)
+  validTo        DateTime?    @map("valid_to") @db.Timestamptz(6)
+  revokedAt      DateTime?    @map("revoked_at") @db.Timestamptz(6)
+  revokedById    String?      @map("revoked_by_id") @db.Uuid
+
+  user      User                    @relation("ComProfileGrantee", fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  role      Role                    @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  userRole  UserRole                @relation(fields: [userId, roleId], references: [userId, roleId], onDelete: Restrict, onUpdate: Restrict)
+  scope     OperationalUnitLocation @relation(fields: [organizationId, unitId, locationId], references: [organizationId, unitId, locationId], onDelete: Restrict, onUpdate: Restrict)
+  revokedBy User?                   @relation("ComProfileGrantRevoker", fields: [organizationId, revokedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([organizationId, userId, unitId, locationId, roleId], map: "com_profile_grants_scope_role_key")
+  @@index([organizationId, roleId])
+  @@map("com_profile_grants")
+}
+
+model ComProfileRelease {
+  environment    ComProfileEnvironment
+  organizationId String                 @map("organization_id") @db.Uuid
+  route          String
+  unitId         String                 @map("unit_id") @db.Uuid
+  locationId     String                 @map("location_id") @db.Uuid
+  state          ComProfileReleaseState @default(DISABLED)
+  activatedAt    DateTime?              @map("activated_at") @db.Timestamptz(6)
+  activatedById  String?                @map("activated_by_id") @db.Uuid
+
+  scope       OperationalUnitLocation @relation(fields: [organizationId, unitId, locationId], references: [organizationId, unitId, locationId], onDelete: Restrict, onUpdate: Restrict)
+  activatedBy User?                   @relation(fields: [organizationId, activatedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([environment, organizationId, route])
+  @@index([organizationId, unitId, locationId])
+  @@map("com_profile_releases")
+}
+
+model ComProfileAudit {
+  id             String                  @id @db.Uuid
+  timestamp      DateTime                @db.Timestamptz(6)
+  action         String
+  decision       ComProfileAuditDecision
+  reason         ComProfileAuditReason
+  correlationId  String                  @map("correlation_id") @db.Uuid
+  actorId        String?                 @map("actor_id") @db.Uuid
+  organizationId String?                 @map("organization_id") @db.Uuid
+  unitId         String?                 @map("unit_id") @db.Uuid
+  locationId     String?                 @map("location_id") @db.Uuid
+
+  @@index([timestamp])
+  @@index([organizationId, timestamp])
+  @@index([correlationId])
+  @@map("com_profile_audits")
 }

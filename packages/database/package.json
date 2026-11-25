@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./com-profile-access": {
+      "types": "./dist/com-profile-access.d.ts",
+      "import": "./dist/com-profile-access.js"
     }
   },
   "scripts": {

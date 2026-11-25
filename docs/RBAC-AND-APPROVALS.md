@@ -31,6 +31,31 @@ A Medical Supervisor may have permission to create patient visits, but only for:
 - Open camps
 - Non-restricted fields
 
+## COM Head Office local candidate
+
+G1-I3B checks the verified issuer and subject for an active identity link,
+account and organization. One active scoped grant must independently
+authorize `administration.organization.view` for the exact organization,
+COM unit and Head Office location. The role, current user-role assignment,
+unit, location and unit-location relationship must all be eligible. The
+route requires an explicit, matching isolated test release. Browser claims,
+the preview PIN and programme assignments convey no COM permissions.
+
+The reader has no grant, release, export or audit administration endpoint.
+The [proposed database role](codex/COM-PROFILE-MIGRATION-PROPOSAL.md) uses
+limited reads and audit inserts. A separate migration owner and separate
+grant/release operators and audit reviewers are proposed. Role naming,
+activation authority, separation of duties and audit oversight remain
+pending management approval. The ordinary API has no functional profile
+route.
+
+The tested SQL trigger preserves the original external identity link and
+prevents clearing a recorded identity revocation. Scoped grant revocation
+currently depends on controlled provisioning privileges. Before providing
+administrative CRUD, approve the grant issuance, suspension, expiry,
+revocation and reauthorization procedures and their audit and approval
+requirements.
+
 ---
 
 # 2. Standard Roles

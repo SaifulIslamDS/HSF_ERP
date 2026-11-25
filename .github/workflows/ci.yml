@@ -66,5 +66,8 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Verify compiled COM persistence API
+        run: node --test scripts/com-profile-persistence-built.test.mjs
+
       - name: Verify built preview access over loopback
         run: node --test scripts/preview-access-http.test.mjs

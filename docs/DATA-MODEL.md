@@ -206,6 +206,32 @@ health.patient.edit
 | user_agent      | TEXT        |
 | created_at      | TIMESTAMPTZ |
 
+## 4.9 G1-I3B COM authorization candidate
+
+The local Prisma source defines the following records for one synthetic
+read-only authorization boundary. The
+[migration proposal](codex/COM-PROFILE-MIGRATION-PROPOSAL.md) was exercised
+only in disposable local PostgreSQL.
+
+| Record                    | Integrity and lifecycle                                                                                                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ExternalIdentity`        | Unique issuer/subject, same-organization user link and local-user lookup index. Proposed SQL preserves the original link and recorded revocation.        |
+| `OperationalUnit`         | Organization-owned unit with a unique code in that organization. COM uses this boundary.                                                                 |
+| `OperationalUnitLocation` | Exact organization/unit/location key with same-organization unit and location references and an independent eligibility state.                           |
+| `ComProfileGrant`         | Unique organization/user/unit/location/role, limited to an existing user-role pair. Composite references enforce tenant and location integrity.          |
+| `ComProfileRelease`       | One row per environment/organization/route with exact unit/location. Defaults to disabled. Proposed SQL allows the test state only in isolation.         |
+| `ComProfileAudit`         | Fixed action, decision and reason, UTC timestamp, correlation and appropriate optional internal IDs. Indexed by time, organization/time and correlation. |
+
+The grant's effective window intersects its own validity with the linked
+user-role validity. A scoped grant restricts deletion of its user-role pair.
+Offboarding can revoke the grant or expire the role assignment. Proposed SQL
+checks grant dates and paired revocation metadata. The dedicated audit
+supports unaffiliated denials and avoids general before/after payloads.
+Audit IDs are historical identifiers rather than cascading foreign keys.
+Disposable database tests exercised the append-only triggers, insert-only
+runtime audit access, constraints and restart durability. Staging
+configuration, retention and operational recovery policy remain open.
+
 ---
 
 # 5. Organizational Structure

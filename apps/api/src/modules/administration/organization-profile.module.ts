@@ -5,6 +5,7 @@ import {
   Get,
   Inject,
   Injectable,
+  Logger,
   MethodNotAllowedException,
   Module,
   ServiceUnavailableException,
@@ -32,13 +33,22 @@ export interface ProfileAuditEvent {
   readonly correlationId: string;
   readonly actorId?: string;
   readonly organizationId?: string;
+  readonly unitId?: string;
+  readonly locationId?: string;
+}
+
+export interface ProfileDecisionStore {
+  inSnapshot<T>(
+    work: (
+      source: ProfileAccessSource & { record(event: ProfileAuditEvent): Promise<void> },
+    ) => Promise<T>,
+  ): Promise<T>;
 }
 
 interface SyntheticProfileOptions {
   readonly trust: TrustedJwks;
   readonly scope: ProfileScope;
-  readonly source: ProfileAccessSource;
-  readonly audit: { record(event: ProfileAuditEvent): Promise<void> };
+  readonly store: ProfileDecisionStore;
 }
 
 const optionsToken = Symbol("synthetic organization profile options");
@@ -46,6 +56,8 @@ const cacheControl = "private, no-store, max-age=0";
 
 @Injectable()
 class OrganizationProfileGuard implements CanActivate {
+  private readonly logger = new Logger(OrganizationProfileGuard.name);
+
   constructor(
     @Inject(JwksVerifier) private readonly verifier: JwksVerifier,
     @Inject(optionsToken) private readonly options: SyntheticProfileOptions,
@@ -65,21 +77,28 @@ class OrganizationProfileGuard implements CanActivate {
       action: organizationProfilePermission,
       correlationId,
     };
-    let account: ProfileAccount | null = null;
-    const record = (decision: ProfileAuditEvent["decision"], reason: ProfileAuditEvent["reason"]) =>
-      this.options.audit.record({
-        ...event,
-        id: randomUUID(),
-        decision,
-        reason,
-        ...(account ? { actorId: account.id, organizationId: account.organizationId } : {}),
-      });
+    const auditEvent = (
+      decision: ProfileAuditEvent["decision"],
+      reason: ProfileAuditEvent["reason"],
+      account: ProfileAccount | null,
+    ): ProfileAuditEvent => ({
+      ...event,
+      id: randomUUID(),
+      decision,
+      reason,
+      ...(account ? { actorId: account.id, organizationId: account.organizationId } : {}),
+      ...(decision === "allow"
+        ? { unitId: this.options.scope.unitId, locationId: this.options.scope.locationId }
+        : {}),
+    });
 
     const deny = async (reason: ProfileAuditEvent["reason"]) => {
       try {
-        await record("deny", reason);
+        await this.options.store.inSnapshot((source) =>
+          source.record(auditEvent("deny", reason, null)),
+        );
       } catch {
-        // An unavailable sink must not change a denial into access or expose sink details.
+        this.logger.warn("COM profile denial audit unavailable");
       }
     };
 
@@ -89,26 +108,29 @@ class OrganizationProfileGuard implements CanActivate {
       throw new UnauthorizedException();
     }
 
+    let denied = false;
+    let auditAttempted = false;
     let allowed: boolean;
     try {
-      account = await this.options.source.findAccount(identity);
-      allowed =
-        account !== null &&
-        (await canReadProfile(this.options.source, account, this.options.scope, Date.now()));
+      allowed = await this.options.store.inSnapshot(async (source) => {
+        const account = await source.findAccount(identity);
+        const allowed =
+          account !== null &&
+          (await canReadProfile(source, account, this.options.scope, Date.now()));
+        denied = !allowed;
+        auditAttempted = true;
+        await source.record(
+          auditEvent(allowed ? "allow" : "deny", allowed ? "authorized" : "access_denied", account),
+        );
+        return allowed;
+      });
     } catch {
-      await deny("access_unavailable");
+      this.logger.warn("COM profile authorization or audit unavailable");
+      if (denied) throw new ForbiddenException();
+      if (!auditAttempted) await deny("access_unavailable");
       throw new ServiceUnavailableException();
     }
-    if (!allowed) {
-      await deny("access_denied");
-      throw new ForbiddenException();
-    }
-
-    try {
-      await record("allow", "authorized");
-    } catch {
-      throw new ServiceUnavailableException();
-    }
+    if (!allowed) throw new ForbiddenException();
     return true;
   }
 }
