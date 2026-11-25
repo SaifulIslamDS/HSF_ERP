@@ -56,6 +56,19 @@ administrative CRUD, approve the grant issuance, suspension, expiry,
 revocation and reauthorization procedures and their audit and approval
 requirements.
 
+G1-I4B adds a functional-session prerequisite to the test-only composition.
+The API checks signed Google MFA and the matching unrevoked session on every
+read, in addition to the identity, role, scope and release decision. The read
+and explicit Continue profile action require committed authorization audit.
+The activity and lifecycle actions require a trusted server proof. A holder
+of a valid bearer cannot create or extend a session directly.
+
+The [session policy](decisions/COM-TECHNICAL-PILOT-SESSION-POLICY.md) requires
+durable logout and next-request denial after committed account withdrawal.
+G1-I4B-DB-R2 exercised these paths against disposable PostgreSQL,
+including the withdrawal trigger and effective role privileges. Hosted
+provisioning, operators and recovery remain subject to separate review.
+
 ---
 
 # 2. Standard Roles

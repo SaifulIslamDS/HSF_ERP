@@ -44,6 +44,16 @@ The original discovery register mixed durable decisions with volatile operationa
 | C-020 | Medical supervisors were using Google Forms for patient data during discovery.                                  | Dated current-state workflow reference; use only for migration/process analysis, not as a permanent architecture fact.                                                                                     |
 | C-021 | HSF uses pnpm for new JavaScript projects.                                                                      | Confirmed technical decision                                                                                                                                                                               |
 
+## COM technical pilot policy approved 25 November 2026
+
+HSF management approved Google-only admission with a private exact-email
+allowlist, controlled enrollment, mandatory MFA, a 30-minute inactivity
+limit and an 8-hour absolute lifetime. The functional ERP session is
+revoked on logout. Committed account withdrawal denies the next request.
+The conditional pilot is limited to 4–10 COM Head Office readers. Protected
+access requires a committed audit record and fails closed.
+[Approved pilot policy and proposed enforcement](decisions/COM-TECHNICAL-PILOT-SESSION-POLICY.md)
+
 # 3. Provisional Product Decisions
 
 | ID    | Decision                                                   | Rationale                                  |

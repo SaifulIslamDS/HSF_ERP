@@ -5,12 +5,12 @@ profile for 4–10 individually authorized Head Office readers.
 
 ## Verified implementation and remaining risks
 
-| Boundary          | Verified in the repository                                                                                                                                                                                                                                                                                         | Required before activation                                                                                                                                                                                                                                                                                                                                             |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Web identity      | Server-only Supabase SSR adapter; same-origin POST for Google start and logout; fixed HTTPS callback and profile destination; PKCE verifier tied to one SDK flow ID; no-store and no-referrer. Uses the session token only after SDK claim verification, configured issuer, authenticated type and subject checks. | No auth routes are registered. The approved staging project must exercise the actual Google redirect, cookie scoping, Site URL and flow ID round trip. The web verifies the issuer and leaves the authoritative audience check to NestJS. Neither layer currently enforces a pilot MFA assurance level.                                                                |
-| NestJS identity   | Test-only G1-I1 verifies issuer, audience, expiry, subject, user type and RS256 against an injected static JWKS. Rejects unknown key IDs and unsupported algorithms. The ordinary API has no profile route.                                                                                                        | Approve and verify the project's exact issuer, audience and asymmetric signing mode. Use RS256 only if the selected key matches. For a different algorithm, separately review and test support before use. Pin trusted key discovery to the approved issuer, bound cache staleness and unknown-key refresh, and test overlap, key retirement and outage.               |
-| Session lifecycle | One SSR client per request. Next.js wrapper preserves SDK cookie updates and emits no-store responses. Local mock tests cover exchange, refresh-cookie persistence and logout. Cookies are Secure, HttpOnly, SameSite=Lax and separate from the preview PIN.                                                       | Any staged binding must use the writable response wrapper. Confirm functional inactivity, signing-key rotation, refresh races, older access token behavior, and logout with the real provider. Successful provider logout clears the browser session and revokes its refresh token, but JWT verification alone may accept an already issued access token until expiry. |
-| Scope and audit   | The local Prisma store reads the immutable issuer/subject link, exact active grant and test release in one transaction with the required allow audit. The adapter and test-only API passed on disposable PostgreSQL with synthetic fixtures.                                                                       | Review the target environment and approve the constraints, privileges, fields, scope, retention and offboarding before any shared application. The preview PIN conveys no business permissions.                                                                                                                                                                        |
+| Boundary          | Verified in the repository                                                                                                                                                                                                                                                                                         | Required before activation                                                                                                                                                                                                                                                                                                                               |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web identity      | Server-only Supabase SSR adapter; same-origin POST for Google start and logout; fixed HTTPS callback and profile destination; PKCE verifier tied to one SDK flow ID; no-store and no-referrer. Uses the session token only after SDK claim verification, configured issuer, authenticated type and subject checks. | No auth routes are registered. The approved staging project must exercise the actual Google redirect, cookie scoping, Site URL and flow ID round trip. The test-only web and API require signed MFA assurance and a stable signed provider session. Hosted MFA, factors and recovery remain unverified.                                                  |
+| NestJS identity   | Test-only G1-I1 verifies issuer, audience, expiry, subject, user type and RS256 against an injected static JWKS. Rejects unknown key IDs and unsupported algorithms. The ordinary API has no profile route.                                                                                                        | Approve and verify the project's exact issuer, audience and asymmetric signing mode. Use RS256 only if the selected key matches. For a different algorithm, separately review and test support before use. Pin trusted key discovery to the approved issuer, bound cache staleness and unknown-key refresh, and test overlap, key retirement and outage. |
+| Session lifecycle | One SSR client per request. Next.js wrapper preserves SDK cookie updates and emits no-store responses. Local mock tests cover fresh PKCE, MFA, refresh-cookie persistence, explicit activity and durable ERP logout. Cookies are Secure, HttpOnly, SameSite=Lax and separate from the preview PIN.                 | Any staged binding must use the writable response wrapper. Prove real PostgreSQL registry rules and provider behavior, including same-session refresh, logout, stale bearer denial, clock boundaries, contention and restore.                                                                                                                            |
+| Scope and audit   | The local Prisma store reads the immutable issuer/subject link, exact active grant and test release in one transaction with the required allow audit. The adapter and test-only API passed on disposable PostgreSQL with synthetic fixtures.                                                                       | Review the target environment and approve the constraints, privileges, fields, scope, retention and offboarding before any shared application. The preview PIN conveys no business permissions.                                                                                                                                                          |
 
 [ADR-0005](../decisions/ADR-0005-supabase-auth-and-postgresql-hosting.md) ·
 [Supabase JWT signing keys](https://supabase.com/docs/guides/auth/signing-keys) ·
@@ -115,13 +115,24 @@ automated DDL, privilege, HTTP, timeout, and recovery checks.
 
 ## Hosting and approval gates
 
+Use the [Google and functional-session staging runbook](COM-GOOGLE-STAGING-RUNBOOK.md) for
+the isolated web and API composition, enrollment controls, and exact
+hosted acceptance matrix. The current factories are test-only. Hosted
+staging needs a separately reviewed release state, verified Google
+payloads, and the remaining OPD-023 implementation and key-retirement
+decisions. Apply the
+[approved 25 November policy and focused session matrix](../decisions/COM-TECHNICAL-PILOT-SESSION-POLICY.md).
+
 1. **Platform and Product Owners — OPD-020.** HSF's Netlify preview origin is
    `https://erp.hsfbd.org/`. The tracked Netlify build publishes Next.js only.
    NestJS has its own `/api/v1` service and local port configuration; no
    separate hosted API origin was verified. Approve a separate HTTPS API
-   origin and ingress, staging region and operators, and isolated staging
-   web/API origins, provider project, Google client and secret stores.
-   Reserve the existing HSF-owned Supabase project for future live use.
+   origin and ingress, staging region and operators, and the exact
+   web/API origins, Netlify context, Google client and secret scopes.
+   Management selected the existing `HSF_ERP` Supabase project and
+   retained the institutional Netlify project, GitHub repository and
+   ERP domain. Verify isolation inside that arrangement before hosted
+   use. A shared issuer cannot establish the ERP environment.
    If isolation is unavailable, keep testing local. Approve backup/restore
    ownership for encrypted backups, a verified disable and rollback path,
    and separate migration, runtime, provisioning and audit credentials.
@@ -129,27 +140,32 @@ automated DDL, privilege, HTTP, timeout, and recovery checks.
    default and effective role privileges on the exact approved staging
    target. The web SSR adapter accepts only the publishable key. Google
    OAuth secret stays in the provider configuration.
-2. **Access owner — OPD-023.** Approve and verify Google-only authentication,
-   no public self-registration, a private server-only Netlify email
+2. **Access owner — OPD-023.** Verify the approved Google-only authentication,
+   disabled password registration and public self-registration, a private server-only Netlify email
    allowlist and provider-side prevention of unauthorized enrollment.
    Require immutable issuer/subject linkage and persistent API authorization
-   independent of the email allowlist. Approve
-   bootstrap and recovery operators, MFA assurance, acceptable inactivity and
-   bearer-revocation semantics, issuer/audience/signing mode and trusted
-   key discovery and rotation. Verify MFA assurance, inactivity and logout
-   behavior on the server.
-   Set the Google redirect to the approved Supabase Auth callback and configure
-   the staging Site URL and exact web `/auth/com/callback`. Verify the
+   independent of the email allowlist. Approve bootstrap and recovery
+   operators, allowed MFA factors, roster synchronization, exact
+   issuer/audience/signing mode, trusted key discovery and rotation, and
+   the session enforcement design. Verify mandatory MFA, 30-minute
+   inactivity and 8-hour absolute expiry on the API.
+   Review the impact of shared Auth settings, preserve the approved
+   default Site URL, and approve the Supabase Google callback and exact
+   staging web `/auth/com/callback`. Verify the
    `sb_flow_id` survives without wildcard redirects. Redact callback queries,
-   auth headers and cookies from ingress and application logs. Approve how to
-   enforce inactivity on the API and immediate token denial after logout if
-   required. Offboarding must withdraw local eligibility and revoke provider
-   sessions, with the ERP denial independent of refresh timing.
+   auth headers and cookies from ingress and application logs. Successful
+   logout must commit ERP session revocation before returning success.
+   Verify stale bearer denial after logout and next-request denial after
+   committed account withdrawal, independent of provider refresh.
 3. **COM, security and release owners — OPD-021/022/024/025/028.** Approve the
    role/permission, organization/unit/Head Office IDs, minimal field set,
-   named cohort within the 4–10 limit, activation owner, separation of duties,
-   audit failure/retention/oversight and the dated COM-first scope record.
+   private roster within the approved 4–10-reader limit, activation owner,
+   separation of duties, audit retention and oversight, and the dated
+   COM-first scope record. Require a committed audit for protected access.
+   Verify fail-closed behavior if it cannot commit.
    Approve exact staging environment binding and a staging-only release state.
+   Prove that a staged account, flow, token, service credential or release
+   cannot grant access from production or preview.
    Approve schema changes and each migration separately. Keep private records
    and cohort lists outside this public repository.
 
@@ -158,14 +174,15 @@ Official guides: [Google setup](https://supabase.com/docs/guides/auth/social-sig
 · [SSR cookie handling](https://supabase.com/docs/guides/auth/server-side/advanced-guide).
 Existing staging and production configurations were not queried.
 
-## G1-I3 sequence and acceptance
+## Staging sequence and acceptance
 
 1. Retain the accepted G1-I3R source and disposable database evidence.
    Review the reproducible acceptance and [migration proposal](MIGRATION-GOVERNANCE-PROPOSAL.md)
    before authorizing an exact staging target.
-2. After separate staging approval, bind the prepared web handlers and the
-   reviewed API store in a staging composition. Preserve the preview PIN.
-   Keep synthetic handlers out of the ordinary applications.
+2. Review the G1-I4B-DB-R2 session acceptance and prove the shared project's
+   environment binding in a separately authorized task. After staging
+   approval, bind the reviewed web and API composition to the exact
+   staging target. Preserve the preview PIN and ordinary application isolation.
 3. Run the matrix below on one exact staging build. Record evidence and
    owner sign-off before separate production approval. If a gate is missing
    on 3 December, keep functional production access disabled.
@@ -181,10 +198,10 @@ repository, production branch, build status and auto-publishing status.
 The tracked build publishes Next.js to `apps/web/.next`. Account-level
 deployment controls are independent of the GitHub validation workflow.
 
-| Case                                                                                                  | Local evidence                                                                          | Required staged result                                                                                                                                                                                   |
-| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Invited, unknown, unassigned or suspended identity                                                    | Mock OAuth and exact synthetic account allow/deny                                       | Invited MFA-backed reader sees only approved fields; uninvited first-time account creation is refused; unknown/unassigned/suspended returns no data.                                                     |
-| Exact unit/location; wrong organization, unit or location; missing or revoked grant; disabled release | Synthetic NestJS scope and revocation tests                                             | Repeat with durable records. Same-token next request denied after committed revoke or disable; no browser-supplied scope or role grants authority.                                                       |
-| Wrong issuer, audience, algorithm, key, expiry or missing credentials                                 | Synthetic JWT denial cases                                                              | Both direct API and browser deny. Verify key rotation, retirement and discovery outage. Preview PIN alone cannot read data.                                                                              |
-| Direct API, forbidden writes and audit-store failure                                                  | Synthetic method denial and 503/no data; built-preview isolation                        | Unauthorized direct reads fail, mutation routes are absent, only minimal append-only audit survives, and failed required audit prevents data response. Verify no shared caching or direct-access bypass. |
-| Logout, refresh, inactivity, recovery and rollback                                                    | Local mock cookie refresh/persistence and logout; production route remains unregistered | Exercise real browser refresh and logout, stale bearer behavior under approved policy, offboarding and MFA recovery. Prove restore and rollback or disable without reopening access.                     |
+| Case                                                                                                  | Local evidence                                                                                           | Required staged result                                                                                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Invited, unknown, unassigned or suspended identity                                                    | Mock OAuth and exact synthetic account allow/deny                                                        | Invited MFA-backed reader sees only approved fields; uninvited first-time account creation is refused; unknown/unassigned/suspended returns no data.                                                     |
+| Exact unit/location; wrong organization, unit or location; missing or revoked grant; disabled release | Synthetic NestJS scope and revocation tests                                                              | Repeat with durable records. Same-token next request denied after committed revoke or disable; no browser-supplied scope or role grants authority.                                                       |
+| Wrong issuer, audience, algorithm, key, expiry or missing credentials                                 | Synthetic JWT denial cases                                                                               | Both direct API and browser deny. Verify key rotation, retirement and discovery outage. Preview PIN alone cannot read data.                                                                              |
+| Direct API, forbidden writes and audit-store failure                                                  | Synthetic method denial and 503/no data; built-preview isolation                                         | Unauthorized direct reads fail, mutation routes are absent, only minimal append-only audit survives, and failed required audit prevents data response. Verify no shared caching or direct-access bypass. |
+| Logout, refresh, inactivity, recovery and rollback                                                    | Local mock cookie refresh/persistence and provider sign-out. Functional registry enforcement is proposed | Prove the fixed deadlines, explicit activity, stale bearer denial, committed withdrawal and recovery without reopening access.                                                                           |

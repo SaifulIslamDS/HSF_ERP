@@ -10,6 +10,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./google-admission": {
+      "types": "./src/google-admission.ts",
+      "import": "./dist/google-admission.js"
+    },
+    "./session-trust": {
+      "types": "./src/session-trust.ts",
+      "import": "./dist/session-trust.js"
     }
   },
   "scripts": {

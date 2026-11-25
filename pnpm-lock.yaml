@@ -35,6 +35,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@hsf/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
       '@nestjs/common':
         specifier: ^11.0.0
         version: 11.1.28(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@8.1.1)
@@ -75,6 +78,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@hsf/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
       '@supabase/ssr':
         specifier: 0.12.7
         version: 0.12.7(@supabase/supabase-js@2.119.2)

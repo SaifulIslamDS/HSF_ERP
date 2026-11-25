@@ -1,23 +1,27 @@
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import {
+  comSessionApiPaths,
+  createSessionTrust,
+  sessionProofHeader,
+} from "@hsf/auth/session-trust";
 import { NextRequest } from "next/server";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComOrganizationProfile } from "../components/com-organization-profile";
-import {
-  comCallbackPath,
-  comProfilePath,
-  createComAccess,
-  withNextComRequest,
-} from "./com-profile.server";
+import { comCallbackPath, comProfilePath, createComAccess } from "./com-profile.server";
+import { createLocalComWebHandler } from "./local-com-staging.server";
+import { createPreviewSessionToken, PREVIEW_ACCESS_COOKIE } from "./preview-access";
 
 vi.mock("server-only", () => ({}));
+afterEach(() => vi.unstubAllEnvs());
 
 const config = {
   webOrigin: "https://web.com-test.invalid",
   apiOrigin: "https://api.com-test.invalid",
   supabaseOrigin: "https://auth.com-test.invalid",
   supabasePublishableKey: "sb_publishable_synthetic",
+  sessionKey: randomBytes(32),
 };
 const noStore = "private, no-store, max-age=0";
 const profile = {
@@ -157,7 +161,26 @@ describe("COM web boundary", () => {
   });
 });
 
-it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout", async () => {
+it("isolates local staging from production and rejects reused or hosted origins", () => {
+  const fetcher = vi.fn<typeof fetch>();
+  expect(() =>
+    createLocalComWebHandler({ ...config, apiOrigin: config.webOrigin }, fetcher),
+  ).toThrow();
+  expect(() =>
+    createLocalComWebHandler({ ...config, apiOrigin: "https://example.org" }, fetcher),
+  ).toThrow();
+  vi.stubEnv("NODE_ENV", "production");
+  expect(() => createLocalComWebHandler(config, fetcher)).toThrow(/requires the test environment/);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("composes private staging preview, Google PKCE and MFA, explicit activity, refresh and durable logout", async () => {
+  const email = "mock-reader@example.invalid";
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", email);
+  vi.stubEnv("HSF_ERP_ACCESS_GATE_ENABLED", "true");
+  vi.stubEnv("HSF_ERP_ACCESS_PIN", "584671");
+  vi.stubEnv("HSF_ERP_ACCESS_SECRET", "synthetic-com-preview-signing-secret-only");
+  const previewToken = createPreviewSessionToken().token;
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const jwk = {
     ...publicKey.export({ format: "jwk" }),
@@ -172,10 +195,26 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
     role: "authenticated",
     app_metadata: { provider: "google" },
     user_metadata: {},
+    email,
+    email_confirmed_at: "2026-11-23T00:00:00Z",
+    identities: [
+      {
+        user_id: "synthetic-subject",
+        provider: "google",
+        identity_data: { email, email_verified: true },
+      },
+    ],
     created_at: "2026-11-23T00:00:00Z",
   };
   const exp = Math.floor(Date.now() / 1000) + 3600;
-  function issueSession(expiresAt: number, refreshToken: string) {
+  let sessionId = randomUUID();
+  const signedTokens = new Set<string>();
+  function issueSession(
+    expiresAt: number,
+    refreshToken: string,
+    assurance = "aal2",
+    sid = sessionId,
+  ) {
     const tokenBody = [
       encode({ alg: "RS256", kid: jwk.kid, typ: "JWT" }),
       encode({
@@ -184,10 +223,13 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
         sub: user.id,
         role: "authenticated",
         is_anonymous: false,
+        aal: assurance,
+        session_id: sid,
         exp: expiresAt,
+        amr: [{ method: "oauth", timestamp: exp - 3600 }],
       }),
     ].join(".");
-    return {
+    const session = {
       access_token:
         tokenBody +
         "." +
@@ -198,8 +240,11 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
       expires_at: expiresAt,
       user,
     };
+    signedTokens.add("Bearer " + session.access_token);
+    return session;
   }
-  const initial = issueSession(exp, "synthetic-refresh");
+  let initial = issueSession(exp, "synthetic-pre-mfa", "aal1");
+  const complete = issueSession(exp, "synthetic-refresh");
   const renewed = issueSession(exp + 3600, "synthetic-renewed-refresh");
   let expectedAccessToken = initial.access_token;
   let refreshes = 0;
@@ -209,6 +254,14 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
 
   const calls: string[] = [];
   let firstChallenge: string | null = null;
+  let apiStatus = 200;
+  let active = false;
+  let erpLogoutFails = false;
+  let providerLogoutFails = false;
+  let mismatchMfaSession = false;
+  const factorId = randomUUID();
+  const challengeId = randomUUID();
+  const trust = createSessionTrust(config.sessionKey);
   const fetcher: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
@@ -222,7 +275,7 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
           refresh_token?: string;
         };
         if (url.searchParams.get("grant_type") === "refresh_token") {
-          expect(body.refresh_token === initial.refresh_token).toBe(true);
+          expect(body.refresh_token === complete.refresh_token).toBe(true);
           expectedAccessToken = renewed.access_token;
           refreshes++;
           return Response.json(renewed);
@@ -235,24 +288,67 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
       }
       case config.supabaseOrigin + "/auth/v1/.well-known/jwks.json":
         return Response.json({ keys: [jwk] });
+      case config.supabaseOrigin + "/auth/v1/user":
+        expect(signedTokens.has(request.headers.get("authorization") ?? "")).toBe(true);
+        return Response.json(user);
+      case config.supabaseOrigin + "/auth/v1/factors/" + factorId + "/challenge":
+        return Response.json({ id: challengeId, type: "totp" });
+      case config.supabaseOrigin + "/auth/v1/factors/" + factorId + "/verify": {
+        const body = (await request.json()) as { challenge_id?: string; code?: string };
+        expect(body.challenge_id === challengeId && body.code === "341277").toBe(true);
+        const verified = mismatchMfaSession
+          ? issueSession(exp, "synthetic-mismatched-refresh", "aal2", randomUUID())
+          : complete;
+        return Response.json(verified);
+      }
       case config.supabaseOrigin + "/auth/v1/logout":
+        expect(active).toBe(false);
+        if (providerLogoutFails) return Response.json({}, { status: 503 });
         return new Response(null, { status: 204 });
+      case config.apiOrigin + comSessionApiPaths.issue:
+      case config.apiOrigin + comSessionApiPaths.activity:
+      case config.apiOrigin + comSessionApiPaths.logout: {
+        const sessionAction =
+          url.pathname === comSessionApiPaths.issue
+            ? "issue"
+            : url.pathname === comSessionApiPaths.activity
+              ? "activity"
+              : "logout";
+        expect(request.method).toBe("POST");
+        expect(request.headers.get("authorization") === "Bearer " + expectedAccessToken).toBe(true);
+        expect(
+          await trust.verify(
+            sessionAction,
+            "Bearer " + expectedAccessToken,
+            request.headers.get(sessionProofHeader) ?? "",
+          ),
+        ).toBeTruthy();
+        if (sessionAction === "issue") {
+          if (apiStatus !== 200 || active) return new Response(null, { status: 403 });
+          active = true;
+        } else if (sessionAction === "logout") {
+          if (erpLogoutFails) return new Response(null, { status: 503 });
+          active = false;
+        } else {
+          expect(active).toBe(true);
+        }
+        return new Response(null, { status: 204 });
+      }
       case config.apiOrigin + apiPath:
         expect(request.headers.get("authorization") === "Bearer " + expectedAccessToken).toBe(true);
-        return Response.json(profile, { headers: { "Cache-Control": noStore } });
+        expect(active).toBe(true);
+        return Response.json(profile, { status: apiStatus, headers: { "Cache-Control": noStore } });
       default:
         throw new Error("Unexpected mock provider request");
     }
   };
-  async function run(request: Request, handler: Parameters<typeof withNextComRequest>[2]) {
+  const handler = createLocalComWebHandler(config, fetcher);
+  async function run(request: Request, preview = true) {
     const headers = new Headers(request.headers);
-    headers.set("cookie", [...jar].map(([name, value]) => name + "=" + value).join("; "));
-    const response = await withNextComRequest(
-      config,
-      new NextRequest(request, { headers }),
-      handler,
-      fetcher,
-    );
+    const cookies = [...jar];
+    if (preview) cookies.push([PREVIEW_ACCESS_COOKIE, previewToken]);
+    headers.set("cookie", cookies.map(([name, value]) => name + "=" + value).join("; "));
+    const response = await handler(new NextRequest(request, { headers }));
     for (const { name, value, ...options } of response.cookies.getAll()) {
       protectedWrites.push(
         options.secure === true && options.httpOnly === true && options.sameSite === "lax",
@@ -265,7 +361,14 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
     return response;
   }
   const start = action("/auth/com/start");
-  const started = await run(start, (access) => access.startGoogle(start));
+  expect((await run(start, false)).status).toBe(401);
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", "");
+  expect((await run(start)).status).toBe(503);
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", email + ",");
+  expect((await run(start)).status).toBe(503);
+  expect(calls).toHaveLength(0);
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", email);
+  const started = await run(start);
   expect(started.status).toBe(303);
   const authorize = new URL(started.headers.get("location") ?? "");
   expect(authorize.searchParams.get("provider")).toBe("google");
@@ -276,33 +379,69 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
   firstChallenge = authorize.searchParams.get("code_challenge");
 
   // The first callback must retain its own verifier after a second sign-in starts.
-  const second = await run(start, (access) => access.startGoogle(start));
+  const second = await run(start);
   const secondAuthorize = new URL(second.headers.get("location") ?? "");
   expect(secondAuthorize.searchParams.get("code_challenge")).not.toBe(firstChallenge);
   const unknownFlow = new URL(returnTo);
   unknownFlow.searchParams.set("sb_flow_id", "unknown-test-flow");
   unknownFlow.searchParams.set("code", "mock-code");
   const rejected = new Request(unknownFlow);
-  expect((await run(rejected, (access) => access.completeGoogle(rejected))).status).toBe(401);
+  expect((await run(rejected)).status).toBe(401);
   expect(calls).not.toContain(config.supabaseOrigin + "/auth/v1/token");
 
   returnTo.searchParams.set("code", "mock-code");
   const callback = new Request(returnTo);
-  const exchanged = await run(callback, (access) => access.completeGoogle(callback));
-  expect(exchanged.status).toBe(303);
-  expect(exchanged.headers.get("location")).toBe(config.webOrigin + comProfilePath);
+  const missingPreview = await run(callback, false);
+  expect(missingPreview.status).toBe(401);
+  expect(missingPreview.headers.has("location")).toBe(false);
+  const exchanged = await run(callback);
+  expect(exchanged.status).toBe(202);
+  expect((await run(callback)).status).toBe(401);
   const page = new Request(config.webOrigin + comProfilePath);
-  const read = () => run(page, async (access) => Response.json(await access.loadProfile()));
-  expect(await (await read()).json()).toMatchObject({ state: "allowed" });
+  const read = () => run(page);
+  expect((await read()).status).toBe(401);
+  expect(calls).not.toContain(config.apiOrigin + apiPath);
+  expect(active).toBe(false);
+  const mfa = (origin: string) =>
+    new Request(config.webOrigin + "/auth/com/mfa", {
+      method: "POST",
+      headers: { Origin: origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ factorId, code: "341277" }),
+    });
+  expect((await run(mfa("https://other.invalid"))).status).toBe(403);
+  mismatchMfaSession = true;
+  expect((await run(mfa(config.webOrigin))).status).toBe(401);
+  expect(active).toBe(false);
+  mismatchMfaSession = false;
+  expectedAccessToken = complete.access_token;
+  const admitted = await run(mfa(config.webOrigin));
+  expect(admitted.status).toBe(303);
+  expect(admitted.headers.get("location")).toBe(config.webOrigin + comProfilePath);
+  expect((await run(mfa(config.webOrigin))).status).toBe(401);
+  expect(calls.filter((call) => call === config.apiOrigin + comSessionApiPaths.issue)).toHaveLength(
+    1,
+  );
+  const html = await read();
+  expect(html.status).toBe(200);
+  const markup = await html.text();
+  expect(markup).toContain(profile.name);
+  expect(markup).not.toContain(email);
+  expect(markup).not.toContain(initial.access_token);
+  expect(markup).not.toContain(complete.access_token);
+  expect(markup).not.toContain(sessionId);
+  expect(calls).not.toContain(config.apiOrigin + comSessionApiPaths.activity);
+  expect((await run(action("/auth/com/activity", "https://other.invalid"))).status).toBe(403);
+  expect(calls).not.toContain(config.apiOrigin + comSessionApiPaths.activity);
+  expect((await run(action("/auth/com/activity"))).status).toBe(303);
   expect(calls).toContain(config.supabaseOrigin + "/auth/v1/.well-known/jwks.json");
   const clock = vi.spyOn(Date, "now").mockReturnValue((exp + 1) * 1000);
   try {
     const refreshed = await read();
     expect(refreshed.cookies.getAll().length).toBeGreaterThan(0);
     expect(refreshed.headers.get("pragma")).toBe("no-cache");
-    expect(await refreshed.json()).toMatchObject({ state: "allowed" });
+    expect(refreshed.status).toBe(200);
     // The next request uses the persisted session without spending the refresh token again.
-    expect(await (await read()).json()).toMatchObject({ state: "allowed" });
+    expect((await read()).status).toBe(200);
     expect(refreshes).toBe(1);
   } finally {
     clock.mockRestore();
@@ -310,7 +449,43 @@ it("exercises the Supabase SSR SDK through mocked PKCE, JWKS, refresh and logout
   expect(protectedWrites.length).toBeGreaterThan(0);
   expect(protectedWrites.every(Boolean)).toBe(true);
   const logout = action("/auth/com/logout");
-  expect((await run(logout, (access) => access.logout(logout))).status).toBe(303);
+  erpLogoutFails = true;
+  expect((await run(logout, false)).status).toBe(503);
+  expect(calls).not.toContain(config.supabaseOrigin + "/auth/v1/logout");
+  expect(active).toBe(true);
+  erpLogoutFails = false;
+  providerLogoutFails = true;
+  expect((await run(logout, false)).status).toBe(303);
   expect(calls).toContain(config.supabaseOrigin + "/auth/v1/logout");
-  expect(await (await read()).json()).toEqual({ state: "signed-out" });
+  expect((await read()).status).toBe(401);
+
+  async function freshCallback() {
+    sessionId = randomUUID();
+    initial = issueSession(exp, "synthetic-refresh");
+    expectedAccessToken = initial.access_token;
+    const began = await run(start);
+    const authorize = new URL(began.headers.get("location") ?? "");
+    firstChallenge = authorize.searchParams.get("code_challenge");
+    const callback = new URL(authorize.searchParams.get("redirect_to") ?? "");
+    callback.searchParams.set("code", "mock-code");
+    return run(new Request(callback));
+  }
+
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", "other@example.invalid");
+  const unapproved = await freshCallback();
+  expect(unapproved.status).toBe(401);
+  expect(unapproved.headers.has("set-cookie")).toBe(false);
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", email);
+  apiStatus = 403;
+  const unauthorized = await freshCallback();
+  expect(unauthorized.status).toBe(403);
+  expect(unauthorized.headers.has("set-cookie")).toBe(false);
+  expect(unauthorized.headers.has("location")).toBe(false);
+  apiStatus = 200;
+
+  expect((await freshCallback()).status).toBe(303);
+  vi.stubEnv("HSF_ALLOWED_GOOGLE_EMAILS", "other@example.invalid");
+  const beforeRemoval = calls.filter((call) => call === config.apiOrigin + apiPath).length;
+  expect((await read()).status).toBe(401);
+  expect(calls.filter((call) => call === config.apiOrigin + apiPath)).toHaveLength(beforeRemoval);
 });

@@ -304,11 +304,39 @@ model ExternalIdentity {
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
 
-  user User @relation(fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  user     User         @relation(fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  sessions ErpSession[]
 
   @@unique([issuer, subject])
+  @@unique([id, issuer, organizationId], map: "external_identities_id_issuer_org_key")
   @@index([organizationId, userId])
   @@map("external_identities")
+}
+
+enum ErpSessionRevocation {
+  LOGOUT
+  ACCOUNT_WITHDRAWAL
+}
+
+model ErpSession {
+  id                   String                @id @db.Uuid
+  issuer               String
+  providerSessionId    String                @map("provider_session_id") @db.Uuid
+  externalIdentityId   String                @map("external_identity_id") @db.Uuid
+  organizationId       String                @map("organization_id") @db.Uuid
+  authenticationFlowId String                @unique @map("authentication_flow_id") @db.Uuid
+  issuedAt             DateTime              @map("issued_at") @db.Timestamptz(6)
+  expiresAt            DateTime              @map("expires_at") @db.Timestamptz(6)
+  lastActivityAt       DateTime              @map("last_activity_at") @db.Timestamptz(6)
+  lastActivityProofAt  BigInt?               @map("last_activity_proof_at")
+  revokedAt            DateTime?             @map("revoked_at") @db.Timestamptz(6)
+  revocationReason     ErpSessionRevocation? @map("revocation_reason")
+
+  externalIdentity ExternalIdentity @relation(fields: [externalIdentityId, issuer, organizationId], references: [id, issuer, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "erp_sessions_identity_scope_fkey")
+
+  @@unique([issuer, providerSessionId])
+  @@index([externalIdentityId, revokedAt])
+  @@map("erp_sessions")
 }
 
 model OperationalUnit {

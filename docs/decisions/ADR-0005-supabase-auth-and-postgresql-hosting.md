@@ -72,6 +72,37 @@ audit history. Those are HSF domain rules and must remain in the ERP data model.
 
 ## Scope
 
+The [COM technical pilot policy dated 25 November 2026](COM-TECHNICAL-PILOT-SESSION-POLICY.md)
+sets the pilot-specific admission, session, cohort and audit requirements
+within this architecture. Its implementation and hosted activation
+require separate authorization.
+
+## 25 November 2026 hosted integration revision
+
+Management selected the existing `HSF_ERP` Supabase project for future
+controlled hosted integration and retained the institutional Netlify
+project, GitHub repository and ERP domain. This removes the proposed
+`HSF_ERP_STAGING` prerequisite.
+
+The project JWT issuer is shared across any approved contexts that use
+this project. A valid issuer, audience or provider account cannot
+establish the ERP environment or grant access. Require an exact web
+origin, callback and API ingress, private host-context secrets, shared
+one-time flow state bound to the intended environment, and a server-bound
+authorization and release check. Prove that staging sessions, grants and
+service credentials cannot authorize the live route.
+[Supabase JWT claims](https://supabase.com/docs/guides/auth/jwt-fields)
+
+Before hosted use, review the impact of project-wide Auth, signing,
+redirect, enrollment and recovery settings. Approve a database boundary
+with dedicated least-privilege roles and separately controlled migration,
+provisioning, runtime and audit access. Verify effective and inherited
+grants, default privileges and Data API exposure for both existing and
+new objects. Retain the preview gate and keep hosted activation closed
+until owners accept staged denial and rollback evidence. Migration
+rehearsal and destructive recovery tests remain disposable.
+[Supabase Data API security](https://supabase.com/docs/guides/api/securing-your-api)
+
 This ADR approves architecture only. It does not authorize authentication,
 database-hosting, or deployment implementation outside the scope of
 `docs/codex/NEXT-TASK.md`.

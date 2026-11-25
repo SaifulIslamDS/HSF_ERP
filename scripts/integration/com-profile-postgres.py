@@ -1,6 +1,7 @@
 """Run the synthetic COM acceptance matrix on a fresh, loopback PostgreSQL server."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,13 @@ import tempfile
 import time
 
 BASELINE = "c8d610f7409bb876168d3ab784cba8fbdfdb42e0"
+COM_BASELINE = "3cef3df82231f32f3774afaba2b13ad0d0ad3ce8"
 HOST = "127.0.0.1"
 REPO = Path(__file__).resolve().parents[2]
 PACKAGE = REPO / "packages/database"
 SCHEMA = PACKAGE / "prisma/schema.prisma"
 PROPOSAL = REPO / "docs/codex/COM-PROFILE-MIGRATION-PROPOSAL.md"
+SESSION_PROPOSAL = REPO / "docs/codex/ERP-SESSION-MIGRATION-PROPOSAL.md"
 APP_DATABASE_VARIABLES = {"DATABASE_URL", "DIRECT_URL", "DB_URL", "DIRECT_DATABASE_URL", "SHADOW_DATABASE_URL"}
 
 
@@ -89,7 +92,7 @@ class DisposablePostgres:
     def run(self, command, *, input_text=None, extra_env=None, expected_error=None, raw=False):
         process = subprocess.run(
             list(map(str, command)), input=input_text, text=True, encoding="utf-8",
-            errors="replace", capture_output=True, timeout=90, cwd=REPO,
+            errors="replace", capture_output=True, timeout=120, cwd=REPO,
             env={**self.environment, **(extra_env or {})},
         )
         if raw:
@@ -228,10 +231,14 @@ $target$;
             require((REPO / relative).is_file(), "Build the workspace before running the suite")
         self.prisma = ["node", prisma, "migrate", "diff", "--config", PACKAGE / "prisma.config.ts"]
         baseline = self.root / "baseline.prisma"
+        com_schema = self.root / "com.prisma"
         bootstrap = self.root / "bootstrap.sql"
         delta = self.root / "delta.sql"
+        session = self.root / "session.sql"
         baseline.write_text(self.run(["git", "show", f"{BASELINE}:packages/database/prisma/schema.prisma"]) + "\n",
                             encoding="utf-8")
+        com_schema.write_text(self.run(["git", "show", f"{COM_BASELINE}:packages/database/prisma/schema.prisma"]) + "\n",
+                              encoding="utf-8")
         fake_env = {
             "DATABASE_URL": "postgresql://placeholder:placeholder@127.0.0.1:1/placeholder",
             "CHECKPOINT_DISABLE": "1",
@@ -239,14 +246,24 @@ $target$;
         bootstrap_sql = self.run(
             [*self.prisma, "--from-empty", "--to-schema", baseline, "--script"], extra_env=fake_env,
         )
-        base_delta = self.run(
-            [*self.prisma, "--from-schema", baseline, "--to-schema", SCHEMA, "--script"], extra_env=fake_env,
-        )
-        fences = re.findall(r"(?ms)^```sql\n(.*?)^```\s*$", PROPOSAL.read_text(encoding="utf-8"))
-        require(len(fences) == 1 and base_delta in fences[0], "Reviewed proposal differs from the Prisma DDL delta")
         bootstrap.write_text(bootstrap_sql + "\n", encoding="utf-8")
-        delta.write_text(fences[0], encoding="utf-8")
-        return bootstrap, delta
+        for initial, final, proposal, output in (
+            (baseline, com_schema, PROPOSAL, delta),
+            (com_schema, SCHEMA, SESSION_PROPOSAL, session),
+        ):
+            expected = self.run(
+                [*self.prisma, "--from-schema", initial, "--to-schema", final, "--script"], extra_env=fake_env,
+            )
+            fences = re.findall(r"(?ms)^```sql\n(.*?)^```\s*$", proposal.read_text(encoding="utf-8"))
+            require(len(fences) == 1 and expected in fences[0], f"{proposal.name} differs from the Prisma DDL delta")
+            output.write_text(fences[0], encoding="utf-8")
+        return bootstrap, delta, session
+
+    def apply_delta(self, source):
+        script = source.read_text(encoding="utf-8")
+        digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        print(f"MIGRATION {source.name} SHA256 {digest} (UTF-8 LF SQL)", flush=True)
+        self.sql(script)
 
     def verify_catalog(self):
         self.sql("SELECT 1;")
@@ -276,18 +293,18 @@ GRANT USAGE ON SCHEMA public TO {runtime}, {auditor};
 GRANT SELECT ON com_profile_audits TO {auditor};
 """ + template.replace("com_test_runtime", runtime) + "\n")
 
-    def run_http(self):
+    def run_http(self, mode="com"):
         self.sql("SELECT 1;")
         configuration = {
             "cluster": self.cluster, "root": str(self.data), "db": self.database,
-            "port": self.port, "users": self.roles, "passwords": self.passwords,
+            "port": self.port, "users": self.roles, "passwords": self.passwords, "mode": mode,
         }
         result = self.run(
             ["node", Path(__file__).with_name("com-profile-postgres-http.mjs")],
             input_text=json.dumps(configuration), extra_env={"NODE_ENV": "test"}, raw=True,
         )
         print(self.redact(result.stdout).strip(), flush=True)
-        require(result.returncode == 0, self.redact(result.stderr + result.stdout))
+        require(result.returncode == 0, self.redact(result.stderr).strip() or f"HTTP {mode} runner exited {result.returncode}")
 
     def verify_recovery(self):
         def contents(database):
@@ -329,26 +346,158 @@ GRANT SELECT ON com_profile_audits TO {auditor};
         )
         mark("runtime connection revoked after disablement")
 
+    def verify_session_recovery(self):
+        runtime = self.roles["runtime"]
+        kind = "https://synthetic-i3c.invalid/auth/v1"
+        subject = "synthetic-session-reader"
+        recovered, later = u(9101), u(9102)
+        session_filter = f"issuer={sql_literal(kind)} AND provider_session_id IN ({recovered},{later})"
+        def issue(provider_id, flow):
+            return f"""SELECT hsf_issue_erp_session({flow},'{kind}','{subject}',{provider_id},{u(1)},{flow},
+                floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint);"""
+        def active(provider_id):
+            return f"SELECT hsf_erp_session_active('{kind}','{subject}',{provider_id},{u(1)});"
+        def fingerprint():
+            return self.sql(f"SELECT md5(string_agg(to_jsonb(s)::text, ',' ORDER BY id)) FROM erp_sessions s WHERE {session_filter};")
 
-def run_matrix(cluster, bootstrap, delta):
+        self.sql("UPDATE com_profile_releases SET state='DISABLED';")
+        self.sql(f"REVOKE CONNECT ON DATABASE {self.database} FROM {runtime};")
+        require(self.sql(issue(recovered, u(9201))) == "t", "Could not stage pre-backup session")
+        self.sql("SELECT 1;")
+        dump = self.root / "session-backup.dump"
+        restore_sql = self.root / "session-restore.sql"
+        self.run([self.program("pg_dump"), "-w", "--format=custom", "--file", dump,
+                  *self.target(self.database, "owner")], extra_env=self.target_environment("owner"))
+        require(self.sql(issue(later, u(9202))) == "t", "Could not stage post-backup session")
+        require(self.sql(f"SELECT hsf_revoke_erp_session('{kind}','{subject}',{recovered});") == "t",
+                "Could not revoke pre-backup session")
+        before = fingerprint()
+        self.stop()
+        self.start()
+        require(fingerprint() == before and self.sql(active(recovered)) == "f" and self.sql(active(later)) == "t",
+                "Session or revocation changed across restart")
+        require(self.sql(issue(recovered, u(9203))) == "f", "Restart dropped provider-session replay marker")
+        mark("SESSION restart preserves session state, committed revocation and replay marker")
+
+        self.run([self.program("pg_restore"), "--exit-on-error", "--file", restore_sql, dump])
+        self.sql("SELECT 1;", database=self.restore_database)
+        self.sql(f"DROP DATABASE {self.restore_database};", database="postgres")
+        self.sql(f"CREATE DATABASE {self.restore_database};", database="postgres")
+        self.sql(f"REVOKE CONNECT, TEMP ON DATABASE {self.restore_database} FROM PUBLIC;",
+                 database=self.restore_database)
+        self.sql(restore_sql.read_text(encoding="utf-8"), database=self.restore_database, atomic=True)
+        require(self.sql(active(recovered), database=self.restore_database) == "t" and
+                self.sql(active(later), database=self.restore_database) == "f", "Backup did not demonstrate rewind")
+        require(self.sql("SELECT state FROM com_profile_releases;", database=self.restore_database) == "DISABLED",
+                "Restored release is not disabled")
+        denied = self.sql("SELECT 1;", database=self.restore_database, role="runtime", guarded=False, raw=True)
+        require(denied.returncode != 0 and "does not have CONNECT privilege" in denied.stderr,
+                "Runtime could connect to the restored database")
+        mark("SESSION older restore loses later revocation and issuance but stays disabled and denies runtime CONNECT")
+
+        require(self.sql(f"SELECT hsf_revoke_erp_session('{kind}','{subject}',{recovered});",
+                         database=self.restore_database) == "t", "Could not invalidate restored session")
+        require(self.sql(issue(recovered, u(9204)), database=self.restore_database) == "f" and
+                self.sql(active(recovered), database=self.restore_database) == "f" and
+                self.sql(active(later), database=self.restore_database) == "f", "Recovery did not fail closed")
+        mark("SESSION invalidated restored session stays denied and retains its replay marker")
+
+
+def verify_identity_truncate(cluster):
+    dependencies = cluster.sql("""
+WITH RECURSIVE related(relid) AS (
+  SELECT 'public.external_identities'::regclass::oid
+  UNION
+  SELECT fk.conrelid
+    FROM pg_constraint fk JOIN related ON fk.confrelid = related.relid
+   WHERE fk.contype = 'f'
+)
+SELECT format('%I.%I', ns.nspname, rel.relname), fk.conname
+  FROM related JOIN pg_class rel ON rel.oid = related.relid
+  JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+  JOIN pg_constraint fk ON fk.conrelid = related.relid AND fk.contype = 'f'
+  JOIN related target ON fk.confrelid = target.relid
+ ORDER BY 1, 2;
+""")
+    require(dependencies == "public.erp_sessions|erp_sessions_identity_scope_fkey",
+            "Unexpected truncate dependency graph: " + dependencies)
+    cluster.sql(f"""
+WITH timing AS (SELECT clock_timestamp() AS issued)
+INSERT INTO public.erp_sessions
+  (id, issuer, provider_session_id, external_identity_id, organization_id,
+   authentication_flow_id, issued_at, expires_at, last_activity_at)
+SELECT {u(60)}, issuer, {u(61)}, id, organization_id,
+       {u(62)}, issued, issued + interval '8 hours', issued
+  FROM public.external_identities CROSS JOIN timing WHERE id = {u(20)};
+""")
+    fingerprint = """
+SELECT (SELECT count(*) FROM public.external_identities),
+       (SELECT md5(string_agg(to_jsonb(e)::text, ',' ORDER BY id)) FROM public.external_identities e),
+       (SELECT count(*) FROM public.erp_sessions),
+       (SELECT md5(string_agg(to_jsonb(s)::text, ',' ORDER BY id)) FROM public.erp_sessions s);
+"""
+    initial = cluster.sql(fingerprint)
+    require(re.fullmatch(r"1[|][0-9a-f]{32}[|]1[|][0-9a-f]{32}", initial),
+            "Expected one linked identity and one session fixture")
+
+    # Even an unexpected successful probe must roll back its transaction.
+    blocked = cluster.sql("BEGIN; TRUNCATE ONLY public.external_identities RESTRICT; ROLLBACK;", raw=True)
+    require(blocked.returncode != 0 and "ERROR:  0A000:" in blocked.stderr and
+            'Table "erp_sessions" references "external_identities"' in blocked.stderr,
+            "Expected 0A000 from the session FK: " + cluster.redact(blocked.stderr))
+    mark("CASE 17A foreign key erp_sessions_identity_scope_fkey rejects identity-only truncate (0A000)")
+
+    # PostgreSQL 17 runs BEFORE TRUNCATE triggers in the explicit table order.
+    blocked = cluster.sql(
+        "BEGIN; TRUNCATE ONLY public.external_identities, ONLY public.erp_sessions RESTRICT; ROLLBACK;",
+        raw=True,
+    )
+    require(blocked.returncode != 0 and
+            "ERROR:  P0001: External identity links cannot be removed" in blocked.stderr and
+            re.search(r"\bPL/pgSQL function (?:public[.])?preserve_external_identity\(\)", blocked.stderr),
+            "Expected P0001 from preserve_external_identity: " + cluster.redact(blocked.stderr))
+    mark("CASE 17B explicit identity-first truncate reaches preserve_external_identity (P0001)")
+
+    triggers = cluster.sql("""
+SELECT t.tgname, t.tgenabled, p.proname
+  FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+ WHERE NOT t.tgisinternal AND (t.tgtype & 32) = 32
+   AND t.tgrelid IN ('public.external_identities'::regclass, 'public.erp_sessions'::regclass)
+ ORDER BY t.tgname;
+""")
+    require(cluster.sql(fingerprint) == initial and triggers.splitlines() == [
+        "erp_session_protect_table|O|hsf_guard_erp_session",
+        "preserve_external_identity_table|O|preserve_external_identity",
+    ], "Truncate probes changed fixture state or trigger configuration")
+    mark("CASE 17C identity and session rows unchanged and both BEFORE TRUNCATE guards enabled")
+    mark("identity truncate protected")
+
+
+def run_matrix(cluster, bootstrap, delta, session):
     settings = cluster.sql(
         "SELECT current_setting('server_version'), current_setting('listen_addresses'), "
         "current_setting('password_encryption'), current_setting('ssl'), current_setting('timezone');",
         database="postgres",
     ).split("|")
-    require(settings[1:] == [HOST, "scram-sha-256", "off", "Asia/Dhaka"], "Unsafe or unexpected server settings")
+    require(settings == ["17.12", HOST, "scram-sha-256", "off", "Asia/Dhaka"], "Unsafe or unexpected server settings")
     print(f"ISOLATION: PostgreSQL {settings[0]}, {HOST}:{cluster.port}, {cluster.database}, "
           f"{cluster.cluster}, temporary storage and SCRAM", flush=True)
     cluster.sql(f"CREATE DATABASE {cluster.database};", database="postgres")
     cluster.create_roles()
-    cluster.sql(bootstrap.read_text(encoding="utf-8"))
+    cluster.apply_delta(bootstrap)
     require(cluster.sql("SELECT to_regclass('public.organizations');") == "organizations", "Baseline missing")
     mark("baseline bootstrap from accepted schema")
 
     ddl = delta.read_text(encoding="utf-8")
-    cluster.sql(ddl)
+    cluster.apply_delta(delta)
     require(cluster.sql("SELECT to_regclass('public.com_profile_audits');") == "com_profile_audits", "Delta missing")
     mark("candidate DDL delta committed")
+    cluster.apply_delta(session)
+    signatures = re.findall(r"(?m)^-- (GRANT EXECUTE ON FUNCTION public[.][^;]+) TO erp_runtime;$",
+                            session.read_text(encoding="utf-8"))
+    require(len(signatures) == 4, "Unexpected session privilege template")
+    cluster.sql("\n".join(f"{grant} TO {cluster.roles['runtime']};" for grant in signatures))
+    mark("SESSION functional DDL committed and dedicated function grants applied")
     cluster.verify_catalog()
     mark("Prisma-managed schema matches live disposable catalog")
     cluster.apply_privileges(ddl)
@@ -396,7 +545,6 @@ def run_matrix(cluster, bootstrap, delta):
       ('immutable link target',f'UPDATE external_identities SET user_id={u(5)}','P0001'),
       ('immutable link subject',"UPDATE external_identities SET subject='another-subject'",'P0001'),
       ('identity delete protected','DELETE FROM external_identities','P0001'),
-      ('identity truncate protected','TRUNCATE external_identities','P0001'),
       ('release rejects incomplete activation',"UPDATE com_profile_releases SET state='TEST_APPROVED'",'23514'),
       ('release rejects wrong scope',f'UPDATE com_profile_releases SET location_id={u(9)}','23503'),
       ('release rejects production test state',f"INSERT INTO com_profile_releases (environment,organization_id,unit_id,location_id,route,state,activated_at,activated_by_id) VALUES ('PRODUCTION',{scope},'{route}','TEST_APPROVED',now(),{u(5)})",'23514'),
@@ -405,6 +553,8 @@ def run_matrix(cluster, bootstrap, delta):
     for name, q, state in tests:
         cluster.sql(q + ';',expected_error=state)
         mark(name)
+        if name == "identity delete protected":
+            verify_identity_truncate(cluster)
     cluster.sql(f"INSERT INTO com_profile_audits {audit_cols} VALUES ({u(31)},now(),'administration.organization.view','DENY','INVALID_IDENTITY',{u(32)});", role='runtime')
     require(cluster.sql("SELECT count(*) FROM com_profile_audits;", role="auditor") == "1", "Auditor could not read the inserted row")
     mark('runtime insert and separate auditor read')
@@ -425,6 +575,9 @@ def run_matrix(cluster, bootstrap, delta):
     cluster.sql("UPDATE external_identities SET revoked_at=NULL;", expected_error="P0001")
     mark("recorded identity revocation cannot be cleared")
     cluster.verify_recovery()
+    cluster.sql(f"GRANT CONNECT ON DATABASE {cluster.database} TO {cluster.roles['runtime']};")
+    cluster.run_http("session")
+    cluster.verify_session_recovery()
 
 
 def main():
@@ -436,22 +589,32 @@ def main():
     require(not temp_parent.is_relative_to(REPO), "Temporary storage must be outside the repository")
     bin_dir = args.pg_bin.resolve(strict=True)
     require(bin_dir.is_dir(), "PostgreSQL binary path must be a directory")
-    with tempfile.TemporaryDirectory(prefix="hsf-com-pg-", dir=temp_parent) as raw_root:
-        root = Path(raw_root).resolve()
-        require(root.parent == temp_parent and not root.is_relative_to(REPO), "Unsafe temporary storage")
-        cluster = DisposablePostgres(root, bin_dir, environment)
-        for executable in ("postgres", "pg_ctl", "initdb", "psql", "pg_dump", "pg_restore"):
-            cluster.program(executable)
-        for tool in ("node", "git"):
-            require(shutil.which(tool), f"Required program unavailable: {tool}")
-        bootstrap, delta = cluster.prepare_sql()
-        try:
-            cluster.initialize()
-            cluster.start()
-            run_matrix(cluster, bootstrap, delta)
-        finally:
-            cluster.stop()
-    print("Disposable server stopped and temporary storage removed.", flush=True)
+    cluster = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="hsf-com-pg-", dir=temp_parent) as raw_root:
+            root = Path(raw_root).resolve()
+            require(root.parent == temp_parent and not root.is_relative_to(REPO), "Unsafe temporary storage")
+            cluster = DisposablePostgres(root, bin_dir, environment)
+            for tool in ("node", "git"):
+                require(shutil.which(tool), f"Required program unavailable: {tool}")
+            for executable in ("postgres", "pg_ctl", "initdb", "psql", "pg_dump", "pg_restore"):
+                version = cluster.run([cluster.program(executable), "--version"])
+                require(re.search(r"\b17[.]12\b", version), f"Unsupported PostgreSQL binary: {executable}")
+                digest = hashlib.sha256(Path(cluster.program(executable)).read_bytes()).hexdigest()
+                print(f"BINARY {executable} SHA256 {digest}", flush=True)
+            bootstrap, delta, session = cluster.prepare_sql()
+            try:
+                cluster.initialize()
+                cluster.start()
+                run_matrix(cluster, bootstrap, delta, session)
+            finally:
+                cluster.stop()
+    finally:
+        if cluster is not None:
+            with socket.socket() as probe:
+                require(probe.connect_ex((HOST, cluster.port)) != 0, "Residual loopback listener")
+            require(not cluster.root.exists(), "Residual temporary storage")
+            print("Disposable server stopped, no loopback listener, and temporary storage removed.", flush=True)
 
 
 if __name__ == "__main__":

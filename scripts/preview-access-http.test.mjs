@@ -66,6 +66,7 @@ async function startPreview(idleMinutes = "") {
     HSF_ERP_ACCESS_PIN: pin,
     HSF_ERP_ACCESS_SECRET: randomBytes(48).toString("hex"),
     HSF_ERP_PUBLIC_URL: origin,
+    HSF_ALLOWED_GOOGLE_EMAILS: "runtime-isolation@example.invalid",
     // Empty overrides also prevent a local dotenv file from supplying test settings.
     HSF_ERP_ACCESS_SESSION_HOURS: "",
     HSF_ERP_ACCESS_IDLE_MINUTES: idleMinutes,
@@ -208,6 +209,16 @@ test("the normal web build leaves COM auth and functional profile wiring disable
   });
   assertNoStorage(callback, 404, "unregistered COM callback");
   assert.equal(callback.headers.has("set-cookie"), false);
+
+  for (const action of ["start", "mfa", "activity", "logout"]) {
+    const response = await request("/auth/com/" + action, {
+      method: "POST",
+      headers: { Cookie: session, Origin: origin },
+    });
+    assert.ok([404, 405].includes(response.status), "unregistered COM action");
+    assert.equal(response.headers.has("set-cookie"), false);
+    await response.body?.cancel();
+  }
 
   const profile = await request("/administration/organization-profile", {
     headers: { Cookie: session },

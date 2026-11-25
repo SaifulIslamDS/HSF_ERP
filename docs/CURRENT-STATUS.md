@@ -229,9 +229,8 @@ activation require separate approval. See
 G1-I3A reviewed the accepted preview and COM auth baseline, and added a
 local SDK regression for refresh-cookie persistence. The proposed staging
 checklist records the remaining identity, durable authorization, audit,
-hosting and recovery gates. The existing HSF-owned Supabase project is
-reserved for future live use. The 3 December 2026 COM read-only pilot
-target remains conditional on recorded approvals and staging evidence.
+hosting and recovery gates. The 3 December 2026 COM read-only pilot target
+remains conditional on recorded approvals and staging evidence.
 
 ## G1-I3B local persistence candidate
 
@@ -286,6 +285,88 @@ passed. The listener and temporary cluster were removed. See the
 Hosted staging, remote publication and operational activation remain
 unauthorized. The Cashbook-first operational sequence has a separate
 requirement and roadmap review under OPD-026 and OPD-028.
+
+## G1-I4A local Google staging composition
+
+G1-I4A adds test-only web and API composition with verified Google email
+admission, fail-closed server configuration and bounded API JWKS refresh.
+The composition reuses Supabase SSR and the existing COM policy and
+Prisma adapter. It keeps the preview PIN independent and keeps functional
+routes unregistered in ordinary builds. The accepted PostgreSQL schema
+and migration sources are unchanged.
+
+The mock-provider tests exercise Google admission, PKCE, refresh,
+callback rejection, logout, direct API denial and signing-key retirement.
+The compiled API tests use the real store with synthetic transactions.
+Hosted Google authentication and a new PostgreSQL acceptance run remain
+outside G1-I4A evidence.
+
+The [staging runbook](codex/COM-GOOGLE-STAGING-RUNBOOK.md) records pending
+provider enrollment configuration, a staging-only release state,
+environment approval and recovery evidence.
+
+## G1-I4R management-approved COM pilot policy
+
+On 25 November 2026, management approved Google-only admission, private
+exact-email allowlisting, controlled enrollment, mandatory MFA,
+30-minute inactivity, 8-hour absolute expiry, durable functional logout,
+and next-request denial after committed account withdrawal. The pilot
+is limited to 4–10 approved COM Head Office readers, and protected
+access must fail closed if the required audit cannot commit.
+
+The [decision record](decisions/COM-TECHNICAL-PILOT-SESSION-POLICY.md)
+separates approved policy from implementation and staged acceptance.
+
+## G1-I4B local functional-session candidate
+
+The test-only web and API require signed Google admission, MFA assurance and
+a stable provider session. The API checks the registry and the existing
+COM authorization and audit transaction on each read. The explicit
+Continue profile action is the only activity renewal. Logout commits
+ERP revocation before attempting local provider sign-out. The PIN remains
+independent and the ordinary applications leave functional routes unregistered.
+
+G1-I4B-DB passes the signed proof timestamp into the registry and
+rechecks it after eligibility and uniqueness waits. A fresh disposable
+PostgreSQL 17.12 run applied the [additive SQL proposal](codex/ERP-SESSION-MIGRATION-PROPOSAL.md)
+and passed catalog parity. It stopped at legacy case 17 when the new
+foreign key rejected an identity-only truncate with SQLSTATE `0A000`
+before the identity trigger could raise the expected `P0001`. The run
+passed 16 legacy cases. The remaining cases did not run. The cluster
+was removed. See the [regression runbook](codex/COM-POSTGRES-REGRESSION.md).
+
+G1-I4B-DB-R1 passed all 44 legacy cases on a fresh PostgreSQL 17.12
+cluster with both controls enabled. The session function privilege
+catalog check passed. The session table catalog check stopped on a
+harness type mismatch. The Node client decoded PostgreSQL `name[]`
+as strings even though the returned names and counts matched. The
+remaining session cases and conditional full local gates did not run.
+The second disposable cluster was removed.
+
+G1-I4B-DB-R2 changed the two catalog aggregates to `text[]` and kept the
+exact assertions. One fresh PostgreSQL 17.12 run passed all 44 legacy
+cases, including 17A–C, and all 40 functional-session checks. It used the
+compiled API, real Prisma transactions and a synthetic provider. Catalog
+parity, deadlines after contention, least privilege, committed audit,
+revocation, restart and sibling restore passed in that local scope.
+The temporary cluster and listener were removed. The disposable PostgreSQL
+scope was accepted after independent review. The recorded R2
+validation also passed 156 source tests and all 16 local gates.
+G1-I4B-F consolidates that reviewed foundation in one local commit.
+Hosted authentication, database acceptance and deployment remain pending.
+
+## Hosted integration direction
+
+Management selected the existing `HSF_ERP` Supabase project for future
+controlled hosted integration and retained the institutional `hsferp`
+Netlify project, GitHub repository and `erp.hsfbd.org`. The shared project requires
+explicit staging isolation, least-privilege roles and controlled release
+binding. Hosted database access, migration, OAuth, enrollment and
+activation still require separate approval. See the
+[hosting revision](decisions/ADR-0005-supabase-auth-and-postgresql-hosting.md).
+
+The 3 December COM technical pilot remains conditional. Cashbook remains the
+first planned operational transactional pilot under its separate approvals.
 
 ## Current next task
 

@@ -1,9 +1,16 @@
 import "server-only";
+import {
+  admitsGoogleUser,
+  hasOAuthAuthentication,
+  parseGoogleEmailAllowlist,
+} from "@hsf/auth/google-admission";
+import { providerSession } from "@hsf/auth/session-trust";
 import { createServerClient, type CookieMethodsServer } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
 export const comProfilePath = "/administration/organization-profile";
 export const comCallbackPath = "/auth/com/callback";
+export const comSessionCookie = "hsf-erp-com-session";
 const apiProfilePath = "/api/v1/administration/organization-profile";
 const noStore = "private, no-store, max-age=0";
 const authHeaders = { "Cache-Control": noStore, "Referrer-Policy": "no-referrer" };
@@ -174,9 +181,17 @@ export function createSupabaseComAccess(
 
   const { auth } = createServerClient(origin, config.supabasePublishableKey, {
     auth: { experimental: { appendPkceFlowIdToRedirects: true } },
-    global: { fetch: (input, init) => fetcher(input, { ...init, redirect: "error" }) },
+    global: {
+      fetch: (input, init) =>
+        fetcher(input, {
+          ...init,
+          redirect: "error",
+          cache: "no-store",
+          signal: AbortSignal.timeout(5000),
+        }),
+    },
     cookieOptions: {
-      name: "hsf-erp-com-session",
+      name: comSessionCookie,
       httpOnly: true,
       secure: true,
       sameSite: "lax",
@@ -185,7 +200,41 @@ export function createSupabaseComAccess(
     cookies: { ...cookies, encode: "tokens-only" },
   });
 
-  return createComAccess(
+  async function verifiedSession(token: string, admit: boolean) {
+    const verified = await auth.getClaims(token);
+    const claims = verified.data?.claims;
+    if (
+      verified.error ||
+      verified.data?.header.alg !== "RS256" ||
+      claims?.iss !== origin + "/auth/v1" ||
+      claims.aud !== "authenticated" ||
+      claims.role !== "authenticated" ||
+      claims.is_anonymous !== false ||
+      typeof claims.sub !== "string" ||
+      !claims.sub ||
+      claims.sub !== claims.sub.trim() ||
+      !hasOAuthAuthentication(claims.amr)
+    ) {
+      return null;
+    }
+    const session = providerSession(claims);
+    if (!session) return null;
+    if (admit) {
+      const approved = parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS);
+      if (!approved) return null;
+      const { data, error } = await auth.getUser(token);
+      if (error || !admitsGoogleUser(data.user, claims.sub, approved)) return null;
+    }
+    return { ...session, issuer: claims.iss, subject: claims.sub, token };
+  }
+
+  async function currentSession(admit = true) {
+    const { data, error } = await auth.getSession();
+    return error || !data.session ? null : verifiedSession(data.session.access_token, admit);
+  }
+
+  let exchanged: Awaited<ReturnType<typeof verifiedSession>> = null;
+  const access = createComAccess(
     config,
     {
       async beginGoogle(callback) {
@@ -197,22 +246,15 @@ export function createSupabaseComAccess(
       },
       async exchangeCode(code, flowId) {
         const { data, error } = await auth.exchangeCodeForSession(code, { flowId });
-        return !error && data.session !== null;
+        if (error || !data.session) return false;
+        exchanged = await verifiedSession(data.session.access_token, true);
+        if (exchanged) return true;
+        await auth.signOut({ scope: "local" });
+        return false;
       },
       async verifiedAccessToken() {
-        const { data, error } = await auth.getSession();
-        if (error || !data.session) return null;
-        const token = data.session.access_token;
-        const verified = await auth.getClaims(token);
-        const claims = verified.data?.claims;
-        return !verified.error &&
-          claims?.iss === origin + "/auth/v1" &&
-          claims.role === "authenticated" &&
-          claims.is_anonymous === false &&
-          typeof claims.sub === "string" &&
-          claims.sub.length > 0
-          ? token
-          : null;
+        const session = await currentSession();
+        return session?.assurance === "aal2" ? session.token : null;
       },
       async signOut() {
         const { error } = await auth.signOut({ scope: "local" });
@@ -221,6 +263,15 @@ export function createSupabaseComAccess(
     },
     fetcher,
   );
+  return {
+    ...access,
+    currentSession,
+    exchangedSession: () => exchanged,
+    async completeMfa(factorId: string, code: string) {
+      const { data, error } = await auth.mfa.challengeAndVerify({ factorId, code });
+      return error || !data ? null : verifiedSession(data.access_token, true);
+    },
+  };
 }
 
 export async function withNextComRequest(

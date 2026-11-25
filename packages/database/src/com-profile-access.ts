@@ -1,4 +1,5 @@
 import type { Prisma, PrismaClient } from "./generated/client.js";
+import { createErpSessionRegistry } from "./erp-session-registry.js";
 
 interface ComScope {
   readonly organizationId: string;
@@ -49,6 +50,7 @@ export function createComProfileStore(
 
 function createSnapshot(transaction: Prisma.TransactionClient, scope: ComScope) {
   return {
+    sessions: createErpSessionRegistry(transaction),
     async findAccount(identity: { issuer: string; subject: string }) {
       const link = await transaction.externalIdentity.findUnique({
         where: { issuer_subject: { issuer: identity.issuer, subject: identity.subject } },

@@ -1,14 +1,19 @@
 import { createPublicKey, verify, type JsonWebKey, type KeyObject } from "node:crypto";
+import { hasOAuthAuthentication } from "@hsf/auth/google-admission";
+import { providerSession } from "@hsf/auth/session-trust";
 
 export interface TrustedJwks {
   readonly issuer: string;
   readonly audience: string;
   readonly keys: readonly (JsonWebKey & { kid: string; alg?: string; use?: string })[];
+  readonly googleOnly?: boolean;
 }
 
 export interface VerifiedIdentity {
   readonly issuer: string;
   readonly subject: string;
+  readonly providerSessionId?: string;
+  readonly assurance?: "aal1" | "aal2";
 }
 
 const base64Url = /^[A-Za-z0-9_-]+$/;
@@ -33,6 +38,7 @@ export class JwksVerifier {
   private readonly keys = new Map<string, KeyObject>();
   private readonly issuer: string;
   private readonly audience: string;
+  private readonly googleOnly: boolean;
 
   constructor(trust: TrustedJwks) {
     if (!trust.issuer || !trust.audience || trust.keys.length === 0) {
@@ -40,6 +46,7 @@ export class JwksVerifier {
     }
     this.issuer = trust.issuer;
     this.audience = trust.audience;
+    this.googleOnly = trust.googleOnly === true;
     for (const jwk of trust.keys) {
       if (
         !jwk.kid ||
@@ -106,6 +113,8 @@ export class JwksVerifier {
       if (
         claims.iss !== this.issuer ||
         !audienceMatches ||
+        (this.googleOnly &&
+          (claims.aud !== this.audience || !hasOAuthAuthentication(claims.amr))) ||
         typeof claims.exp !== "number" ||
         !Number.isFinite(claims.exp) ||
         claims.exp <= now ||
@@ -119,7 +128,7 @@ export class JwksVerifier {
       ) {
         return null;
       }
-      return { issuer: this.issuer, subject: claims.sub };
+      return { issuer: this.issuer, subject: claims.sub, ...providerSession(claims) };
     } catch {
       return null;
     }

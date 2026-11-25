@@ -232,6 +232,21 @@ Disposable database tests exercised the append-only triggers, insert-only
 runtime audit access, constraints and restart durability. Staging
 configuration, retention and operational recovery policy remain open.
 
+### G1-I4B functional session candidate
+
+`ErpSession` links to the immutable external identity, issuer and organization
+as a composite foreign key. The issuer plus signed provider session ID and
+the authenticated flow ID are independently unique. Issuance, fixed expiry,
+last qualifying activity, last accepted activity proof time, and coarse
+revocation metadata support authorization and replay denial. The index on
+identity and revocation supports coordinated withdrawal.
+
+The [SQL proposal](codex/ERP-SESSION-MIGRATION-PROPOSAL.md) adds
+time and transition guards, controlled writes and replay tombstones. Session
+tokens stay outside the registry. G1-I4B-DB-R2 verified constraints,
+privileges and recovery on disposable PostgreSQL. Hosted migrations
+still require separate approval.
+
 ---
 
 # 5. Organizational Structure

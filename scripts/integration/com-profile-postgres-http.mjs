@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const conf = JSON.parse(readFileSync(0, "utf8"));
 const label = /^hsf_com_([a-f0-9]{12})$/.exec(conf.cluster)?.[1];
 assert.ok(label, "Expected a disposable cluster marker");
+assert.ok(["com", "session"].includes(conf.mode), "Unknown matrix mode");
 assert.equal(conf.db, "hsf_com_test_" + label);
 assert.ok(Number.isInteger(conf.port) && conf.port > 0 && conf.port <= 65535);
 for (const role of ["owner", "runtime", "auditor"]) {
@@ -167,11 +168,7 @@ async function audit(id, expected) {
   );
   assert.deepEqual(rows, expected ? [expected] : []);
 }
-try {
-  await owner.connect();
-  await auditor.connect();
-  await guard();
-  await checkRuntime();
+async function runComMatrix() {
   app = await NestFactory.create(
     SyntheticOrganizationProfileModule.register({
       trust: {
@@ -334,6 +331,30 @@ try {
     mark("runtime schema privilege withdrawal denies reads on the already-open pool");
   } finally {
     await change("GRANT USAGE ON SCHEMA public TO " + conf.users.runtime);
+  }
+}
+
+try {
+  await owner.connect();
+  await auditor.connect();
+  await guard();
+  await checkRuntime();
+  if (conf.mode === "session") {
+    const { runSessionMatrix } = await import("./erp-session-postgres-http.mjs");
+    await runSessionMatrix({
+      conf,
+      owner,
+      auditor,
+      actualStore,
+      change,
+      clientConfig,
+      keyCheck,
+      checkRuntime,
+      scope,
+      id,
+    });
+  } else {
+    await runComMatrix();
   }
 } finally {
   await app?.close();
