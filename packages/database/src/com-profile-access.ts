@@ -23,6 +23,7 @@ interface AuditRecord {
   readonly decision: keyof typeof auditDecisions;
   readonly reason: keyof typeof auditReasons;
   readonly correlationId: string;
+  readonly eventKind?: "CANDIDATE_ISSUED" | "ERP_ADMISSION" | "ACTIVITY" | "REFRESH_CHECK";
   readonly actorId?: string;
   readonly organizationId?: string;
   readonly unitId?: string;
@@ -32,15 +33,23 @@ interface AuditRecord {
 export function createComProfileStore(
   database: Pick<PrismaClient, "$transaction">,
   scope: ComScope,
+  environment?: string,
 ) {
   return {
+    ...(environment ? { environment } : {}),
     inSnapshot<T>(work: (snapshot: ReturnType<typeof createSnapshot>) => Promise<T>): Promise<T> {
       return database.$transaction(
         async (transaction) => {
           await transaction.$executeRaw`SET LOCAL statement_timeout = '1500ms'`;
           // The pg adapter normalizes timestamp offsets to UTC without shifting the clock time.
           await transaction.$executeRaw`SET LOCAL TIME ZONE 'UTC'`;
-          return work(createSnapshot(transaction, scope));
+          if (environment !== undefined) {
+            const [binding] = await transaction.$queryRaw<{ ok: boolean }[]>`
+              SELECT public.hsf_com_environment_matches(${environment}, 'api') AS ok
+            `;
+            if (binding?.ok !== true) throw new Error("COM database environment unavailable");
+          }
+          return work(createSnapshot(transaction, scope, environment));
         },
         { isolationLevel: "RepeatableRead", maxWait: 500, timeout: 2000 },
       );
@@ -48,9 +57,13 @@ export function createComProfileStore(
   };
 }
 
-function createSnapshot(transaction: Prisma.TransactionClient, scope: ComScope) {
+function createSnapshot(
+  transaction: Prisma.TransactionClient,
+  scope: ComScope,
+  environment?: string,
+) {
   return {
-    sessions: createErpSessionRegistry(transaction),
+    sessions: createErpSessionRegistry(transaction, environment),
     async findAccount(identity: { issuer: string; subject: string }) {
       const link = await transaction.externalIdentity.findUnique({
         where: { issuer_subject: { issuer: identity.issuer, subject: identity.subject } },
@@ -169,6 +182,22 @@ function createSnapshot(transaction: Prisma.TransactionClient, scope: ComScope) 
 
     async record(event: AuditRecord) {
       // INSERT without RETURNING permits a runtime role with no audit read access.
+      if (environment !== undefined) {
+        await transaction.$executeRaw`
+          INSERT INTO "com_profile_audits"
+            ("id","timestamp","action","decision","reason","correlation_id",
+            "actor_id","organization_id","unit_id","location_id","event_kind")
+          VALUES (
+            ${event.id}::uuid, ${event.timestamp}::timestamptz, ${event.action},
+            ${auditDecisions[event.decision]}::"ComProfileAuditDecision",
+            ${auditReasons[event.reason]}::"ComProfileAuditReason", ${event.correlationId}::uuid,
+            ${event.actorId ?? null}::uuid, ${event.organizationId ?? null}::uuid,
+            ${event.unitId ?? null}::uuid, ${event.locationId ?? null}::uuid,
+            ${event.eventKind ?? "PROTECTED_ACCESS"}
+          )
+        `;
+        return;
+      }
       await transaction.$executeRaw`
         INSERT INTO "com_profile_audits"
           ("id", "timestamp", "action", "decision", "reason", "correlation_id",

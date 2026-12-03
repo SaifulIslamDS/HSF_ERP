@@ -76,3 +76,32 @@ export function localComOrigin(value: string): string {
   }
   return url.origin;
 }
+
+// Only a privileged Supabase hook invocation may supply this event.
+export function admitsGoogleEnrollment(event: unknown, approved: ReadonlySet<string>) {
+  const payload = record(event);
+  const user = record(payload?.user);
+  const app = record(user?.app_metadata);
+  const identities = user?.identities;
+  const email = normalizedEmail(user?.email);
+  if (
+    !record(payload?.metadata) ||
+    !email ||
+    !approved.has(email) ||
+    user?.is_anonymous !== false ||
+    app?.provider !== "google" ||
+    !Array.isArray(app.providers) ||
+    app.providers.length !== 1 ||
+    app.providers[0] !== "google" ||
+    !Array.isArray(identities) ||
+    identities.length !== 1
+  )
+    return false;
+  const identity = record(identities[0]);
+  const data = record(identity?.identity_data);
+  return (
+    identity?.provider === "google" &&
+    data?.email_verified === true &&
+    normalizedEmail(data.email) === email
+  );
+}

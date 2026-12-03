@@ -332,7 +332,8 @@ model ErpSession {
   revokedAt            DateTime?             @map("revoked_at") @db.Timestamptz(6)
   revocationReason     ErpSessionRevocation? @map("revocation_reason")
 
-  externalIdentity ExternalIdentity @relation(fields: [externalIdentityId, issuer, organizationId], references: [id, issuer, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "erp_sessions_identity_scope_fkey")
+  externalIdentity ExternalIdentity      @relation(fields: [externalIdentityId, issuer, organizationId], references: [id, issuer, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "erp_sessions_identity_scope_fkey")
+  completion       ComSessionCompletion?
 
   @@unique([issuer, providerSessionId])
   @@index([externalIdentityId, revokedAt])
@@ -422,9 +423,52 @@ model ComProfileAudit {
   organizationId String?                 @map("organization_id") @db.Uuid
   unitId         String?                 @map("unit_id") @db.Uuid
   locationId     String?                 @map("location_id") @db.Uuid
+  environmentKey String?                 @map("environment_key") @db.VarChar(24)
+  eventKind      String                  @default("PROTECTED_ACCESS") @map("event_kind") @db.VarChar(24)
 
   @@index([timestamp])
   @@index([organizationId, timestamp])
   @@index([correlationId])
   @@map("com_profile_audits")
+}
+
+model ComEnvironmentBinding {
+  singleton   Boolean @id @default(true)
+  environment String  @db.VarChar(24)
+  database    String  @db.VarChar(63)
+  apiRole     String  @map("api_role") @db.VarChar(63)
+  webRole     String  @map("web_role") @db.VarChar(63)
+
+  @@map("com_environment_bindings")
+}
+
+model ComAuthFlow {
+  environment       String    @db.VarChar(24)
+  id                String    @db.VarChar(64)
+  phase             String    @db.VarChar(8)
+  callback          String    @db.VarChar(512)
+  context           String    @db.VarChar(64)
+  browserDigest     String    @map("browser_digest") @db.VarChar(64)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt        DateTime? @map("consumed_at") @db.Timestamptz(6)
+  issuer            String?   @db.VarChar(512)
+  subject           String?   @db.Uuid
+  providerSessionId String?   @map("provider_session_id") @db.Uuid
+
+  @@id([environment, id, phase])
+  @@index([expiresAt])
+  @@map("com_auth_flows")
+}
+
+model ComSessionCompletion {
+  sessionId        String    @id @map("session_id") @db.Uuid
+  environment      String    @db.VarChar(24)
+  browserDigest    String    @map("browser_digest") @db.VarChar(64)
+  completionDigest String    @unique @map("completion_digest") @db.VarChar(64)
+  deadline         DateTime  @db.Timestamptz(6)
+  admittedAt       DateTime? @map("admitted_at") @db.Timestamptz(6)
+
+  session ErpSession @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("com_session_completions")
 }

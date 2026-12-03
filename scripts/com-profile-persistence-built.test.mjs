@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { createRequire } from "node:module";
+import { request as httpRequest } from "node:http";
 import { test } from "node:test";
 import { createComProfileStore } from "../packages/database/dist/com-profile-access.js";
+import { comEnvironment } from "../packages/auth/dist/com-integration.js";
 import {
   comSessionApiPaths,
   createSessionTrust,
@@ -28,15 +30,438 @@ const actor = "00000000-0000-4000-8000-000000000004";
 const scope = { organizationId: org, unitId: unit, locationId: location };
 const permission = "administration.organization.view";
 
+test("compiled COM authorization isolates shared-issuer sessions, proofs and release decisions", async (t) => {
+  process.env.NODE_ENV = "test";
+  const email = "environment-reader@example.invalid";
+  process.env.HSF_ALLOWED_GOOGLE_EMAILS = email;
+  t.after(() => delete process.env.HSF_ALLOWED_GOOGLE_EMAILS);
+  const issuer = "https://shared-provider.com-test.invalid/auth/v1";
+  const subject = randomUUID();
+  const providerSessionId = randomUUID();
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = {
+    ...pair.publicKey.export({ format: "jwk" }),
+    kid: "synthetic-environment",
+    alg: "ES256",
+  };
+  const publishableKey = "sb_publishable_synthetic";
+  function bearer(overrides = {}) {
+    const body = [
+      { kid: jwk.kid, alg: "ES256" },
+      {
+        iss: issuer,
+        aud: audience,
+        sub: subject,
+        role: audience,
+        is_anonymous: false,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000),
+        amr: [{ method: "oauth" }],
+        aal: "aal2",
+        session_id: providerSessionId,
+        ...overrides,
+      },
+    ]
+      .map((value) => Buffer.from(JSON.stringify(value)).toString("base64url"))
+      .join(".");
+    return (
+      "Bearer " +
+      body +
+      "." +
+      sign("sha256", Buffer.from(body), {
+        key: pair.privateKey,
+        dsaEncoding: "ieee-p1363",
+      }).toString("base64url")
+    );
+  }
+  const sessionKey = randomBytes(32);
+  const admitted = {
+    id: subject,
+    email,
+    email_confirmed_at: "2026-11-25T00:00:00Z",
+    app_metadata: { provider: "google" },
+    identities: [
+      { user_id: subject, provider: "google", identity_data: { email, email_verified: true } },
+    ],
+  };
+  let providerUser = admitted;
+  let roster = email;
+  function environment(name) {
+    const context = {
+      environment: name,
+      webOrigin: "https://web-" + name + ".com-test.invalid",
+      apiOrigin: "https://api-" + name + ".com-test.invalid",
+      supabaseOrigin: new URL(issuer).origin,
+    };
+    const trust = createSessionTrust(sessionKey, Date.now, comEnvironment(context));
+    let active = false,
+      committedCompletion,
+      admitted = false,
+      release = "test-approved",
+      accountStatus = "active",
+      grant = true,
+      registryEligible = true,
+      auditFails = false,
+      deadlineAfterAudit = false,
+      audits = 0,
+      afterCommit;
+    const flows = new Set();
+    const store = {
+      environment: name,
+      inSnapshot: async (work) => {
+        let next = active,
+          issued,
+          evidence,
+          admittedNext = admitted,
+          recorded = 0;
+        const result = await work({
+          findAccount: async () => ({
+            id: actor,
+            organizationId: org,
+            organizationActive: true,
+            status: accountStatus,
+            assignments: [
+              {
+                ...scope,
+                active: grant,
+                roleActive: true,
+                permissions: [permission],
+                validFrom: 0,
+                validUntil: null,
+              },
+            ],
+          }),
+          findRelease: async () => release,
+          record: async () => {
+            if (auditFails) throw new Error("Synthetic audit failure");
+            recorded++;
+          },
+          sessions: {
+            issue: async () => {
+              assert.fail("Environment API must not invoke legacy issuance");
+            },
+            issueForFlow: async (binding, organizationId, id, signedAt, flow) => {
+              if (active || flows.has(id)) return false;
+              assert.equal(binding.providerSessionId, flow.providerSessionId);
+              assert.equal(organizationId, org);
+              assert.ok(signedAt < flow.expiresAt);
+              issued = id;
+              evidence = flow;
+              next = true;
+              return true;
+            },
+            checkFlowIssue: async () =>
+              recorded === 1 && !deadlineAfterAudit ? Date.now() + 28_800_000 : null,
+            isActive: async () =>
+              assert.fail("Environment API must not invoke legacy read eligibility"),
+            useCompletion: async (binding, _, completion) => {
+              if (
+                !active ||
+                !registryEligible ||
+                binding.providerSessionId !== providerSessionId ||
+                completion.browserDigest !== committedCompletion?.browserDigest ||
+                completion.completionDigest !== committedCompletion?.completionDigest
+              )
+                return null;
+              const first = !admittedNext;
+              admittedNext = true;
+              return first ? "first" : "existing";
+            },
+            recordActivity: async (_, __, ___, completion) => active && !!completion,
+            revoke: async () => {
+              const previous = next;
+              next = false;
+              return previous;
+            },
+          },
+        });
+        active = next;
+        admitted = admittedNext;
+        audits += recorded;
+        if (issued) {
+          flows.add(issued);
+          committedCompletion = evidence;
+          afterCommit?.();
+        }
+        return result;
+      },
+    };
+    const make = (candidateStore) =>
+      createLocalComApiModule(
+        {
+          ...context,
+          supabasePublishableKey: publishableKey,
+          sessionKey,
+          scope,
+          store: candidateStore,
+          integration: { ...context, readEnrollmentRoster: async () => roster },
+        },
+        async (url, init) => {
+          assert.equal(new Headers(init.headers).get("apikey"), publishableKey);
+          assert.equal(init.redirect, "error");
+          if (url === issuer + "/.well-known/jwks.json") return Response.json({ keys: [jwk] });
+          assert.equal(url, issuer + "/user");
+          return Response.json(providerUser);
+        },
+      );
+    assert.throws(() => make({ ...store, environment: "foreign" }), /database context mismatch/);
+    return {
+      module: make(store),
+      trust,
+      host: new URL(context.apiOrigin).host,
+      setAuditFails: (value = true) => {
+        auditFails = value;
+      },
+      failDeadlineAfterAudit: (value) => {
+        deadlineAfterAudit = value;
+      },
+      auditCount: () => audits,
+      afterCommit: (action) => {
+        afterCommit = action;
+      },
+      setRelease: (state) => {
+        release = state;
+      },
+      setStatus: (state) => {
+        accountStatus = state;
+      },
+      setGrant: (value) => {
+        grant = value;
+      },
+      setRegistryEligible: (value) => {
+        registryEligible = value;
+      },
+    };
+  }
+  const first = environment("alpha"),
+    second = environment("beta");
+  const token = bearer();
+  const completion = { browserDigest: "a".repeat(64), completionDigest: "b".repeat(64) };
+  const flow = () => ({
+    expiresAt: Date.now() + 30_000,
+    providerSessionId,
+    ...completion,
+  });
+  const headers = async (
+    context,
+    action,
+    authorization = token,
+    id,
+    issuance,
+    possession = completion,
+  ) => ({
+    host: context.host,
+    authorization,
+    [sessionProofHeader]: await context.trust.sign(
+      action,
+      authorization,
+      id,
+      action === "issue" ? (issuance ?? flow()) : undefined,
+      ["read", "activity", "refresh"].includes(action) ? possession : undefined,
+    ),
+  });
+  async function status(res, expected) {
+    assert.equal(res.status, expected);
+    assert.equal(res.headers.get("cache-control"), "private, no-store, max-age=0");
+    const text = await res.text();
+    assert.equal(text.includes("Synthetic COM Organization"), expected === 200);
+  }
+  await serve(first.module, async (a) =>
+    serve(second.module, async (b) => {
+      await status(await a(route, { host: first.host, authorization: token }), 403);
+      await status(
+        await a(
+          comSessionApiPaths.issue,
+          await headers(first, "issue", bearer({ aal: "aal1" })),
+          "POST",
+        ),
+        401,
+      );
+      const expiry = Date.now() + 30_000;
+      const proofId = randomUUID();
+      const issuance = { ...flow(), expiresAt: expiry };
+      const validHeaders = await headers(first, "issue", token, proofId, issuance);
+      const missing = createSessionTrust(sessionKey);
+      await status(
+        await a(
+          comSessionApiPaths.issue,
+          {
+            ...validHeaders,
+            [sessionProofHeader]: await missing.sign("issue", token, proofId),
+          },
+          "POST",
+        ),
+        403,
+      );
+      await status(
+        await a(
+          comSessionApiPaths.issue,
+          await headers(first, "issue", token, proofId, {
+            ...issuance,
+            providerSessionId: randomUUID(),
+          }),
+          "POST",
+        ),
+        403,
+      );
+      const beforeFailedIssues = first.auditCount();
+      first.setAuditFails();
+      await status(await a(comSessionApiPaths.issue, validHeaders, "POST"), 503);
+      first.setAuditFails(false);
+      first.failDeadlineAfterAudit(true);
+      await status(await a(comSessionApiPaths.issue, validHeaders, "POST"), 403);
+      first.failDeadlineAfterAudit(false);
+      assert.equal(first.auditCount(), beforeFailedIssues);
+      await status(await a(route, await headers(first, "read")), 403);
+      const issuanceResult = await a(comSessionApiPaths.issue, validHeaders, "POST");
+      assert.match(issuanceResult.headers.get("x-hsf-erp-expires-at"), /^[1-9][0-9]{12}$/);
+      await status(issuanceResult, 204);
+      await status(
+        await a(
+          route,
+          await headers(first, "read", token, undefined, undefined, {
+            ...completion,
+            browserDigest: "c".repeat(64),
+          }),
+        ),
+        403,
+      );
+      await status(
+        await a(
+          route,
+          await headers(first, "read", token, undefined, undefined, {
+            ...completion,
+            completionDigest: "c".repeat(64),
+          }),
+        ),
+        403,
+      );
+      await status(
+        await a(comSessionApiPaths.activity, await headers(first, "activity"), "POST"),
+        204,
+      );
+      await status(
+        await a(comSessionApiPaths.refresh, await headers(first, "refresh"), "POST"),
+        204,
+      );
+      await status(
+        await a(route, await headers(first, "read", bearer({ session_id: randomUUID() }))),
+        403,
+      );
+      first.setGrant(false);
+      await status(await a(route, await headers(first, "read")), 403);
+      first.setGrant(true);
+      // The PostgreSQL registry retains its existing idle and absolute predicates.
+      first.setRegistryEligible(false);
+      await status(await a(route, await headers(first, "read")), 403);
+      await status(
+        await a(comSessionApiPaths.refresh, await headers(first, "refresh"), "POST"),
+        403,
+      );
+      first.setRegistryEligible(true);
+      await status(
+        await a(comSessionApiPaths.issue, await headers(first, "issue", token, proofId), "POST"),
+        403,
+      );
+      await status(await a(route, await headers(first, "read")), 200);
+      await status(
+        await b(route, {
+          ...(await headers(first, "read")),
+          host: second.host,
+          "x-hsf-environment": "alpha",
+        }),
+        403,
+      );
+      await status(await b(route, await headers(second, "read")), 403);
+      await status(await a(route, { ...(await headers(first, "read")), host: second.host }), 403);
+      first.setRelease("disabled");
+      await status(await a(route, await headers(first, "read")), 403);
+      first.setRelease("test-approved");
+      first.setStatus("suspended");
+      await status(await a(route, await headers(first, "read")), 403);
+      first.setStatus("inactive");
+      await status(await a(route, await headers(first, "read")), 403);
+      first.setStatus("active");
+      providerUser = { ...admitted, app_metadata: { provider: "email" } };
+      await status(await a(route, await headers(first, "read")), 401);
+      providerUser = { ...admitted, email: "unapproved@example.invalid" };
+      await status(await a(route, await headers(first, "read")), 401);
+      providerUser = admitted;
+      roster = "drifted@example.invalid";
+      await status(await a(route, await headers(first, "read")), 503);
+      roster = email;
+      first.setAuditFails();
+      await status(await a(route, await headers(first, "read")), 503);
+      await status(await a(comSessionApiPaths.logout, await headers(first, "logout"), "POST"), 204);
+      await status(await a(route, await headers(first, "read")), 403);
+
+      const originalNow = Date.now;
+      const late = { ...flow(), completionDigest: "d".repeat(64) };
+      const lateProofId = randomUUID();
+      first.setAuditFails(false);
+      first.afterCommit(() => {
+        Date.now = () => late.expiresAt;
+      });
+      const lateProof = await headers(first, "issue", token, lateProofId, late);
+      try {
+        const response = await a(comSessionApiPaths.issue, lateProof, "POST");
+        assert.equal(response.headers.has("x-hsf-erp-expires-at"), false);
+        await status(response, 403);
+        const refreshed = bearer({
+          iat: Math.floor(originalNow() / 1000),
+          exp: Math.floor(originalNow() / 1000) + 600,
+        });
+        const missing = createSessionTrust(sessionKey);
+        await status(
+          await a(route, {
+            host: first.host,
+            authorization: refreshed,
+            [sessionProofHeader]: await missing.sign("read", refreshed),
+          }),
+          403,
+        );
+        await status(await a(route, await headers(first, "read", refreshed)), 403);
+        await status(await a(comSessionApiPaths.issue, lateProof, "POST"), 403);
+      } finally {
+        Date.now = originalNow;
+        first.afterCommit(undefined);
+      }
+    }),
+  );
+});
+
 async function serve(module, work) {
   const app = await NestFactory.create(module, { logger: false, abortOnError: false });
   try {
     app.setGlobalPrefix("api/v1");
     await app.listen(0, "127.0.0.1");
     const origin = await app.getUrl();
-    await work((path, headers, method = "GET") =>
-      fetch(origin + path, { method, headers, signal: AbortSignal.timeout(5000) }),
-    );
+    await work((path, headers, method = "GET") => {
+      if (!headers?.host)
+        return fetch(origin + path, { method, headers, signal: AbortSignal.timeout(5000) });
+      // Undici supplies its own Host. Inject the logical ingress host only on this loopback socket.
+      return new Promise((resolve, reject) => {
+        const outgoing = httpRequest(
+          origin + path,
+          { method, headers, signal: AbortSignal.timeout(5000) },
+          (incoming) => {
+            const parts = [];
+            incoming.on("data", (part) => parts.push(part));
+            incoming.once("error", reject);
+            incoming.once("end", () =>
+              resolve(
+                new Response(incoming.statusCode === 204 ? null : Buffer.concat(parts), {
+                  status: incoming.statusCode,
+                  headers: incoming.headers,
+                }),
+              ),
+            );
+          },
+        );
+        outgoing.once("error", reject);
+        outgoing.end();
+      });
+    });
   } finally {
     await app.close();
   }

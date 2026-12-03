@@ -1,13 +1,26 @@
 ﻿import "server-only";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { localComOrigin, parseGoogleEmailAllowlist } from "@hsf/auth/google-admission";
+import { createEs256Verifier } from "@hsf/auth/es256";
+import {
+  comEnvironment,
+  flowLifetimeMs,
+  synchronizedGoogleRoster,
+  type ComFlow,
+  type ComFlowKey,
+  type ComFlowStore,
+  type ReadEnrollmentRoster,
+} from "@hsf/auth/com-integration";
 import {
   comSessionApiPaths,
   createSessionTrust,
+  sessionExpiryHeader,
   sessionProofHeader,
   uuid,
   type SessionAction,
   type ErpSessionBinding,
+  type FlowIssuance,
+  type CompletionEvidence,
 } from "@hsf/auth/session-trust";
 import { NextResponse, type NextRequest } from "next/server";
 import { ComOrganizationProfile } from "../components/com-organization-profile";
@@ -25,6 +38,7 @@ import {
   isPreviewGateEnabled,
   isPreviewSessionValid,
 } from "./preview-access";
+import { erpEntryLoading, renderErpEntry, type ErpEntryState } from "./erp-entry";
 
 const startPath = "/auth/com/start";
 const logoutPath = "/auth/com/logout";
@@ -32,11 +46,13 @@ const mfaPath = "/auth/com/mfa";
 const activityPath = "/auth/com/activity";
 const pendingCookie = "__Host-hsf-com-mfa";
 const pendingLifetimeMs = 300_000;
+const dashboardPath = "/dashboard";
 const authHeaders = {
   "Cache-Control": "private, no-store, max-age=0",
   "Referrer-Policy": "no-referrer",
 };
 const secureCookie = { path: "/", httpOnly: true, secure: true, sameSite: "lax" } as const;
+const loadingHash = createHash("sha256").update(erpEntryLoading).digest("base64");
 
 interface PendingFlow {
   readonly binding: ErpSessionBinding;
@@ -56,13 +72,18 @@ function expireCookie(response: NextResponse, name: string) {
   response.cookies.set(name, "", { ...secureCookie, maxAge: 0 });
 }
 
-function clearComSession(response: NextResponse, request: NextRequest) {
+function clearComSession(
+  response: NextResponse,
+  request: NextRequest,
+  sessionCookie = comSessionCookie,
+  mfaCookie = pendingCookie,
+) {
   for (const { name } of request.cookies.getAll()) {
     if (
-      name === pendingCookie ||
-      name === comSessionCookie ||
-      name.startsWith(comSessionCookie + ".") ||
-      name.startsWith(comSessionCookie + "-")
+      name === mfaCookie ||
+      name === sessionCookie ||
+      name.startsWith(sessionCookie + ".") ||
+      name.startsWith(sessionCookie + "-")
     ) {
       expireCookie(response, name);
     }
@@ -78,10 +99,25 @@ function sameSession(left: ErpSessionBinding, right: ErpSessionBinding) {
   );
 }
 
-async function mfaInput(request: NextRequest) {
-  if (request.headers.get("content-type") !== "application/json") return null;
+function callbackFlowId(pkceId: string) {
+  return createHash("sha256")
+    .update("com-callback:" + pkceId)
+    .digest("hex")
+    .slice(0, 32)
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+async function mfaInput(request: NextRequest, operational: boolean) {
+  const type = request.headers.get("content-type")?.split(";")[0];
+  if (type !== (operational ? "application/x-www-form-urlencoded" : "application/json"))
+    return null;
   const text = await request.text();
   if (text.length > 256) return null;
+  if (operational) {
+    const form = new URLSearchParams(text);
+    const [code, duplicate] = form.getAll("code");
+    return code && !duplicate && /^[0-9]{6}$/.test(code) ? { code, factorId: null } : null;
+  }
   let payload: unknown;
   try {
     payload = JSON.parse(text);
@@ -102,8 +138,33 @@ async function mfaInput(request: NextRequest) {
   return { factorId: payload.factorId, code: payload.code };
 }
 
+function digest(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function entry(state: ErpEntryState, status: number) {
+  return new NextResponse(renderErpEntry(state), {
+    status,
+    headers: {
+      ...authHeaders,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-" +
+        loadingHash +
+        "'",
+    },
+  });
+}
+
 export function createLocalComWebHandler(
-  config: ComStagingConfig & { readonly sessionKey: Uint8Array },
+  config: ComStagingConfig & {
+    readonly sessionKey: Uint8Array;
+    readonly integration?: {
+      readonly environment: string;
+      readonly flowStore: ComFlowStore;
+      readonly readEnrollmentRoster: ReadEnrollmentRoster;
+    };
+  },
   fetcher: typeof fetch,
 ) {
   if (process.env.NODE_ENV !== "test")
@@ -117,28 +178,101 @@ export function createLocalComWebHandler(
     throw new Error("Local COM requires a Supabase publishable key");
   }
 
-  // Local-only server-side authentication transactions. The browser holds an opaque
-  // handle. Restart discards unfinished flows without affecting durable ERP sessions.
-  const pending = new Map<string, PendingFlow>();
-  const trust = createSessionTrust(config.sessionKey);
-  async function callApi(action: SessionAction, token: string, flowId?: string) {
+  // Preserve the original disposable-test composition for its accepted regression suite.
+  const integration = config.integration;
+  const legacyPending = integration ? null : new Map<string, PendingFlow>();
+  const context =
+    integration && comEnvironment({ ...config, environment: integration.environment });
+  const contextHash = context ? digest(context) : "";
+  const cookieSuffix = integration ? "-" + contextHash.slice(0, 16) : "";
+  const scopedPending = pendingCookie + cookieSuffix;
+  const browserCookie = "__Host-hsf-com-browser" + cookieSuffix;
+  const completionCookie = "__Host-hsf-erp-completion" + cookieSuffix;
+  const sessionCookie = integration
+    ? "__Host-" + comSessionCookie + cookieSuffix
+    : comSessionCookie;
+  const callback = web + comCallbackPath;
+  const destination = integration ? dashboardPath : comProfilePath;
+  const trust = createSessionTrust(config.sessionKey, Date.now, context);
+  const scopedConfig: ComStagingConfig = integration
+    ? {
+        ...config,
+        environmentTrust: {
+          verify: createEs256Verifier(
+            localComOrigin(config.supabaseOrigin) + "/auth/v1",
+            config.supabasePublishableKey,
+            fetcher,
+          ),
+          readEnrollmentRoster: integration.readEnrollmentRoster,
+          signRead: (bearer, completion) =>
+            trust.sign("read", bearer, undefined, undefined, completion),
+          authorizeRefresh: async (token, completion) =>
+            (await callApi("refresh", token, undefined, undefined, completion)) === 204,
+          cookieName: sessionCookie,
+        },
+      }
+    : config;
+
+  async function sendApi(
+    action: Exclude<SessionAction, "read">,
+    token: string,
+    flowId?: string,
+    flow?: FlowIssuance,
+    completion?: CompletionEvidence,
+  ) {
     const bearer = "Bearer " + token;
     const response = await fetcher(api + comSessionApiPaths[action], {
       method: "POST",
       headers: {
         Authorization: bearer,
-        [sessionProofHeader]: await trust.sign(action, bearer, flowId),
+        [sessionProofHeader]: await trust.sign(action, bearer, flowId, flow, completion),
       },
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
     await response.body?.cancel();
+    return response;
+  }
+
+  async function callApi(
+    action: Exclude<SessionAction, "read">,
+    token: string,
+    flowId?: string,
+    flow?: FlowIssuance,
+    completion?: CompletionEvidence,
+  ) {
+    return apiStatus(await sendApi(action, token, flowId, flow, completion));
+  }
+
+  function apiStatus(response: Response) {
     return response.status === 204
       ? 204
       : [401, 403].includes(response.status)
         ? response.status
         : 503;
+  }
+
+  async function issueForFlow(session: ErpSessionBinding & { token: string }, flow: ComFlow) {
+    if (!flow.identity || !sameSession(flow.identity, session) || flow.expiresAt <= Date.now()) {
+      return { status: 401 };
+    }
+    const credential = randomBytes(32).toString("base64url");
+    const response = await sendApi("issue", session.token, flow.id, {
+      expiresAt: flow.expiresAt,
+      providerSessionId: session.providerSessionId,
+      browserDigest: flow.browserDigest,
+      completionDigest: digest(credential),
+    });
+    const status = apiStatus(response);
+    if (status !== 204) return { status };
+    const now = Date.now();
+    if (flow.expiresAt <= now) return { status: 401 };
+    const expiry = response.headers.get(sessionExpiryHeader) ?? "";
+    const expiresAt = Number(expiry);
+    if (!/^[1-9][0-9]{12}$/.test(expiry) || expiresAt <= now || expiresAt > now + 28_801_000)
+      return { status: 503 };
+    return { status, delivered: { credential, expiresAt, deadline: flow.expiresAt } };
   }
 
   return async (request: NextRequest): Promise<NextResponse> => {
@@ -149,64 +283,181 @@ export function createLocalComWebHandler(
     if (
       ![startPath, comCallbackPath, logoutPath, comProfilePath, activityPath, mfaPath].includes(
         path,
-      )
+      ) &&
+      !(integration && (path === "/" || path === dashboardPath))
     ) {
       return reject(404);
     }
     if (
       [startPath, logoutPath, activityPath, mfaPath].includes(path) &&
+      !(integration && path === mfaPath && request.method === "GET") &&
       (request.method !== "POST" || request.headers.get("origin") !== web)
     )
       return reject(403);
     if (
+      !integration &&
       path !== logoutPath &&
       (!isPreviewGateEnabled() ||
         !isPreviewSessionValid(request.cookies.get(PREVIEW_ACCESS_COOKIE)?.value))
     )
       return reject(401);
-    if (path !== logoutPath && !parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS)) {
+    if (
+      !integration &&
+      path !== logoutPath &&
+      !parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS)
+    ) {
       return path === comProfilePath ? clearComSession(reject(503), request) : reject(503);
     }
-    for (const [id, flow] of pending) {
-      if (flow.expiresAt <= Date.now()) pending.delete(id);
+    for (const [id, flow] of legacyPending ?? []) {
+      if (flow.expiresAt <= Date.now()) legacyPending?.delete(id);
     }
-    const flowId = request.cookies.get(pendingCookie)?.value;
+    const flowId = request.cookies.get(scopedPending)?.value;
+    const browser = request.cookies.get(browserCookie)?.value;
+    const candidate = request.cookies.get(completionCookie)?.value;
+    const completion =
+      integration &&
+      browser &&
+      uuid.test(browser) &&
+      candidate &&
+      /^[A-Za-z0-9_-]{43}$/.test(candidate) &&
+      Buffer.from(candidate, "base64url").toString("base64url") === candidate
+        ? { browserDigest: digest(browser), completionDigest: digest(candidate) }
+        : undefined;
+    let nextBrowser: string | undefined;
     let nextFlowId: string | undefined;
+    let delivered: { credential: string; expiresAt: number; deadline: number } | undefined;
+    async function finish(session: ErpSessionBinding & { token: string }, flow: ComFlow) {
+      const issued = await issueForFlow(session, flow);
+      if (!issued.delivered) return reject(issued.status);
+      delivered = issued.delivered;
+      return redirect(web + destination);
+    }
+    function flowKey(id: string, phase: ComFlowKey["phase"], browserId: string): ComFlowKey {
+      if (!integration) throw new Error("COM environment missing");
+      return {
+        id,
+        phase,
+        environment: integration.environment,
+        context: contextHash,
+        callback,
+        browserDigest: digest(browserId),
+      };
+    }
 
     try {
+      if (integration && ["/", startPath].includes(path)) {
+        await synchronizedGoogleRoster(
+          process.env.HSF_ALLOWED_GOOGLE_EMAILS,
+          integration.readEnrollmentRoster,
+        );
+        if (path === "/") return request.method === "GET" ? entry("sign-in", 200) : reject(405);
+      }
       const response = await withNextComRequest(
-        config,
+        scopedConfig,
         request,
         async (access) => {
-          if (path === startPath) return access.startGoogle(request);
+          if (path === startPath) {
+            const response = await access.startGoogle(request);
+            if (!integration || response.status !== 303) return response;
+            const location = response.headers.get("location");
+            if (!location) return reject(503);
+            const supplied = new URL(location).searchParams.getAll("redirect_to");
+            if (supplied.length !== 1 || !supplied[0]) return reject(503);
+            const destination = new URL(supplied[0]);
+            const ids = destination.searchParams.getAll("sb_flow_id");
+            const id = ids[0];
+            if (
+              destination.origin + destination.pathname !== callback ||
+              destination.username ||
+              destination.password ||
+              destination.hash ||
+              destination.searchParams.size !== 1 ||
+              ids.length !== 1 ||
+              !id ||
+              !/^[A-Za-z0-9_-]{8,64}$/.test(id)
+            )
+              return reject(503);
+            const browserId = browser && uuid.test(browser) ? browser : randomUUID();
+            if (
+              !(await integration.flowStore.create({
+                ...flowKey(callbackFlowId(id), "callback", browserId),
+                expiresAt: Date.now() + flowLifetimeMs,
+                identity: null,
+              }))
+            )
+              return reject(503);
+            if (browserId !== browser) nextBrowser = browserId;
+            return response;
+          }
           if (path === logoutPath) {
             const session = await access.currentSession(false);
             if (!session || session.assurance !== "aal2") return reject(401);
             const result = await callApi("logout", session.token);
             if (result !== 204) return reject(result);
-            if (flowId) pending.delete(flowId);
+            if (flowId) legacyPending?.delete(flowId);
             await access.logout(request);
-            return redirect(web + comProfilePath);
+            return redirect(web + (integration ? "/" : comProfilePath));
           }
 
           if (path === comCallbackPath) {
+            let original: ComFlow | null = null;
+            if (integration) {
+              const ids = url.searchParams.getAll("sb_flow_id");
+              const codes = url.searchParams.getAll("code");
+              if (
+                request.method !== "GET" ||
+                url.searchParams.has("error") ||
+                !browser ||
+                !uuid.test(browser) ||
+                ids.length !== 1 ||
+                !ids[0] ||
+                !/^[A-Za-z0-9_-]{8,64}$/.test(ids[0]) ||
+                codes.length !== 1 ||
+                !codes[0] ||
+                codes[0].length > 1024
+              )
+                return reject(400);
+              original = await integration.flowStore.consume(
+                flowKey(callbackFlowId(ids[0]), "callback", browser),
+              );
+              if (!original || original.expiresAt <= Date.now()) return reject(401);
+            }
             const response = await access.completeGoogle(request);
             if (response.status !== 303) return response;
             const session = access.exchangedSession();
-            if (!session) return reject(401);
+            if (!session || (original && original.expiresAt <= Date.now())) return reject(401);
+            if (flowId) legacyPending?.delete(flowId);
+            const binding = {
+              issuer: session.issuer,
+              subject: session.subject,
+              providerSessionId: session.providerSessionId,
+            };
+            if (integration) {
+              if (!original) return reject(401);
+              const finalKey = { ...original, phase: "mfa" as const };
+              if (
+                !(await integration.flowStore.create({
+                  ...finalKey,
+                  identity: binding,
+                }))
+              )
+                return reject(503);
+              if (session.assurance === "aal2") {
+                const claimed = await integration.flowStore.consume(finalKey);
+                return claimed ? finish(session, claimed) : reject(401);
+              }
+              if (original.expiresAt <= Date.now()) return reject(401);
+              nextFlowId = original.id;
+              return redirect(web + mfaPath);
+            }
             const id = randomUUID();
-            if (flowId) pending.delete(flowId);
             if (session.assurance === "aal2") {
               const result = await callApi("issue", session.token, id);
               return result === 204 ? response : reject(result);
             }
-            if (pending.size >= 100) return reject(503);
-            pending.set(id, {
-              binding: {
-                issuer: session.issuer,
-                subject: session.subject,
-                providerSessionId: session.providerSessionId,
-              },
+            if (!legacyPending || legacyPending.size >= 100) return reject(503);
+            legacyPending.set(id, {
+              binding,
               busy: false,
               expiresAt: Date.now() + pendingLifetimeMs,
             });
@@ -215,10 +466,51 @@ export function createLocalComWebHandler(
           }
 
           if (path === mfaPath) {
-            const flow = flowId ? pending.get(flowId) : undefined;
-            const input = await mfaInput(request);
+            if (integration && request.method === "GET") {
+              const initial = await access.currentSession();
+              return initial?.assurance === "aal1" &&
+                flowId &&
+                uuid.test(flowId) &&
+                browser &&
+                uuid.test(browser)
+                ? entry("mfa", 200)
+                : entry("denied", 401);
+            }
+            const input = await mfaInput(request, !!integration);
             if (!input) return reject(400);
-            if (!flowId || !flow || flow.busy || pending.get(flowId) !== flow) return reject(401);
+            if (integration) {
+              if (!flowId || !uuid.test(flowId) || !browser || !uuid.test(browser))
+                return reject(401);
+              const claimed = await integration.flowStore.consume(flowKey(flowId, "mfa", browser));
+              const initial = await access.currentSession();
+              if (
+                !claimed?.identity ||
+                claimed.expiresAt <= Date.now() ||
+                !initial ||
+                initial.assurance !== "aal1" ||
+                !sameSession(claimed.identity, initial)
+              )
+                return reject(401);
+              const factorId = await access.findTotpFactor();
+              if (!factorId || !uuid.test(factorId)) return reject(401);
+              const verified = await access.completeMfa(factorId, input.code);
+              if (
+                verified?.assurance !== "aal2" ||
+                !sameSession(claimed.identity, verified) ||
+                claimed.expiresAt <= Date.now()
+              )
+                return reject(401);
+              return finish(verified, claimed);
+            }
+            const flow = flowId ? legacyPending?.get(flowId) : undefined;
+            if (
+              !flowId ||
+              !flow ||
+              flow.busy ||
+              legacyPending?.get(flowId) !== flow ||
+              !input.factorId
+            )
+              return reject(401);
             flow.busy = true;
             try {
               const initial = await access.currentSession();
@@ -228,11 +520,11 @@ export function createLocalComWebHandler(
                 !verified ||
                 verified.assurance !== "aal2" ||
                 !sameSession(flow.binding, verified) ||
-                pending.get(flowId) !== flow ||
+                legacyPending?.get(flowId) !== flow ||
                 flow.expiresAt <= Date.now()
               )
                 return reject(401);
-              pending.delete(flowId);
+              legacyPending?.delete(flowId);
               const result = await callApi("issue", verified.token, flowId);
               return result === 204 ? redirect(web + comProfilePath) : reject(result);
             } finally {
@@ -241,14 +533,21 @@ export function createLocalComWebHandler(
           }
 
           if (path === activityPath) {
+            if (integration && !completion) return reject(401);
             const session = await access.currentSession();
             if (!session || session.assurance !== "aal2") return reject(401);
-            const result = await callApi("activity", session.token);
-            return result === 204 ? redirect(web + comProfilePath) : reject(result);
+            const result = await callApi(
+              "activity",
+              session.token,
+              undefined,
+              undefined,
+              completion,
+            );
+            return result === 204 ? redirect(web + destination) : reject(result);
           }
 
           if (request.method !== "GET") return reject(405);
-          const result = await access.loadProfile();
+          const result = await access.loadProfile(completion);
           if (result.state !== "allowed") {
             return reject({ "signed-out": 401, denied: 403, unavailable: 503 }[result.state]);
           }
@@ -264,26 +563,65 @@ export function createLocalComWebHandler(
         fetcher,
       );
 
-      if (path === comCallbackPath && response.status === 202 && nextFlowId) {
-        response.cookies.set(pendingCookie, nextFlowId, {
+      if (delivered && response.status === 303) {
+        if (!browser || delivered.deadline <= Date.now()) return entry("denied", 401);
+        const options = { ...secureCookie, expires: new Date(delivered.expiresAt) };
+        response.cookies.set(completionCookie, delivered.credential, options);
+        response.cookies.set(browserCookie, browser, options);
+      }
+      if (nextBrowser && response.status === 303) {
+        response.cookies.set(browserCookie, nextBrowser, {
+          ...secureCookie,
+          maxAge: flowLifetimeMs / 1000,
+        });
+      }
+      if (path === comCallbackPath && nextFlowId && response.status === (integration ? 303 : 202)) {
+        response.cookies.set(scopedPending, nextFlowId, {
           ...secureCookie,
           maxAge: pendingLifetimeMs / 1000,
         });
         return response;
       }
       if (path === comCallbackPath || path === mfaPath) {
+        if (integration && path === mfaPath && request.method === "GET") return response;
+        if (integration && response.status !== 303) {
+          const denied = entry(response.status === 503 ? "unavailable" : "denied", response.status);
+          if (path === mfaPath)
+            return clearComSession(denied, request, sessionCookie, scopedPending);
+          return denied;
+        }
         if (response.status !== 303) return reject(response.status);
-        expireCookie(response, pendingCookie);
+        expireCookie(response, scopedPending);
       }
+      if (integration && path === logoutPath) expireCookie(response, completionCookie);
       if (path === logoutPath && response.status === 303) {
-        return clearComSession(redirect(web + comProfilePath), request);
+        const signedOut = clearComSession(
+          redirect(web + (integration ? "/" : comProfilePath)),
+          request,
+          sessionCookie,
+          scopedPending,
+        );
+        if (integration) expireCookie(signedOut, completionCookie);
+        return signedOut;
       }
-      if (path === comProfilePath && response.status === 403) {
-        return clearComSession(reject(403), request);
+      if ([comProfilePath, destination].includes(path) && response.status === 403) {
+        const denied = clearComSession(
+          integration ? entry("denied", 403) : reject(403),
+          request,
+          sessionCookie,
+          scopedPending,
+        );
+        if (integration) expireCookie(denied, completionCookie);
+        return denied;
       }
+      if (integration && path === destination && response.status === 401)
+        return entry("denied", 401);
+      if (integration && response.status === 503) return entry("unavailable", 503);
       return response;
     } catch {
-      return reject(503);
+      const failure = integration ? entry("unavailable", 503) : reject(503);
+      if (integration && path === logoutPath) expireCookie(failure, completionCookie);
+      return failure;
     }
   };
 }

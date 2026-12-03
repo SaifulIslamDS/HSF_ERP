@@ -4,8 +4,16 @@ import {
   hasOAuthAuthentication,
   parseGoogleEmailAllowlist,
 } from "@hsf/auth/google-admission";
-import { providerSession } from "@hsf/auth/session-trust";
-import { createServerClient, type CookieMethodsServer } from "@supabase/ssr";
+import { providerSession, type CompletionEvidence } from "@hsf/auth/session-trust";
+import { synchronizedGoogleRoster, type ReadEnrollmentRoster } from "@hsf/auth/com-integration";
+import type { createEs256Verifier } from "@hsf/auth/es256";
+import { sessionProofHeader } from "@hsf/auth/session-trust";
+import {
+  combineChunks,
+  createServerClient,
+  stringFromBase64URL,
+  type CookieMethodsServer,
+} from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
 export const comProfilePath = "/administration/organization-profile";
@@ -21,12 +29,19 @@ export interface ComStagingConfig {
   readonly apiOrigin: string;
   readonly supabaseOrigin: string;
   readonly supabasePublishableKey: string;
+  readonly environmentTrust?: {
+    readonly verify: ReturnType<typeof createEs256Verifier>;
+    readonly readEnrollmentRoster: ReadEnrollmentRoster;
+    readonly signRead: (bearer: string, completion: CompletionEvidence) => Promise<string>;
+    readonly authorizeRefresh: (token: string, completion: CompletionEvidence) => Promise<boolean>;
+    readonly cookieName: string;
+  };
 }
 
 interface ComSessionProvider {
   beginGoogle(callback: string): Promise<string | null>;
   exchangeCode(code: string, flowId: string): Promise<boolean>;
-  verifiedAccessToken(): Promise<string | null>;
+  verifiedAccessToken(completion?: CompletionEvidence): Promise<string | null>;
   signOut(): Promise<boolean>;
 }
 
@@ -125,13 +140,22 @@ export function createComAccess(
       return reject(503);
     },
 
-    async loadProfile(): Promise<ComProfileResult> {
+    async loadProfile(completion?: CompletionEvidence): Promise<ComProfileResult> {
       try {
-        const token = await provider.verifiedAccessToken();
+        if (config.environmentTrust && !completion) return { state: "signed-out" };
+        const token = await provider.verifiedAccessToken(completion);
         if (!token) return { state: "signed-out" };
 
+        const bearer = "Bearer " + token;
+        const headers = new Headers({ Authorization: bearer, Accept: "application/json" });
+        if (config.environmentTrust && completion) {
+          headers.set(
+            sessionProofHeader,
+            await config.environmentTrust.signRead(bearer, completion),
+          );
+        }
         const response = await fetcher(api + apiProfilePath, {
-          headers: { Authorization: "Bearer " + token, Accept: "application/json" },
+          headers,
           cache: "no-store",
           redirect: "error",
           signal: AbortSignal.timeout(5000),
@@ -178,20 +202,45 @@ export function createSupabaseComAccess(
   if (!config.supabasePublishableKey.startsWith("sb_publishable_")) {
     throw new Error("COM staging requires a Supabase publishable key");
   }
+  const trust = config.environmentTrust;
+  function providerTokens(value: unknown) {
+    return value &&
+      typeof value === "object" &&
+      "access_token" in value &&
+      typeof value.access_token === "string" &&
+      value.access_token.length <= 16_384 &&
+      "refresh_token" in value &&
+      typeof value.refresh_token === "string" &&
+      value.refresh_token.length > 0 &&
+      value.refresh_token.length <= 2048
+      ? { access_token: value.access_token, refresh_token: value.refresh_token }
+      : null;
+  }
 
   const { auth } = createServerClient(origin, config.supabasePublishableKey, {
     auth: { experimental: { appendPkceFlowIdToRedirects: true } },
     global: {
-      fetch: (input, init) =>
-        fetcher(input, {
+      fetch: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (
+          trust &&
+          url.pathname === "/auth/v1/token" &&
+          url.searchParams.getAll("grant_type").includes("refresh_token")
+        ) {
+          return Promise.resolve(
+            Response.json({ message: "ERP refresh authorization required" }, { status: 403 }),
+          );
+        }
+        return fetcher(input, {
           ...init,
           redirect: "error",
           cache: "no-store",
           signal: AbortSignal.timeout(5000),
-        }),
+        });
+      },
     },
     cookieOptions: {
-      name: comSessionCookie,
+      name: config.environmentTrust?.cookieName ?? comSessionCookie,
       httpOnly: true,
       secure: true,
       sameSite: "lax",
@@ -200,7 +249,7 @@ export function createSupabaseComAccess(
     cookies: { ...cookies, encode: "tokens-only" },
   });
 
-  async function verifiedSession(token: string, admit: boolean) {
+  async function legacyClaims(token: string) {
     const verified = await auth.getClaims(token);
     const claims = verified.data?.claims;
     if (
@@ -218,17 +267,49 @@ export function createSupabaseComAccess(
       return null;
     }
     const session = providerSession(claims);
+    return session ? { ...session, issuer: claims.iss, subject: claims.sub } : null;
+  }
+
+  async function verifiedSession(token: string, admit: boolean) {
+    const trust = config.environmentTrust;
+    const session = trust ? await trust.verify("Bearer " + token) : await legacyClaims(token);
     if (!session) return null;
     if (admit) {
-      const approved = parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS);
+      const approved = trust
+        ? await synchronizedGoogleRoster(
+            process.env.HSF_ALLOWED_GOOGLE_EMAILS,
+            trust.readEnrollmentRoster,
+          )
+        : parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS);
       if (!approved) return null;
       const { data, error } = await auth.getUser(token);
-      if (error || !admitsGoogleUser(data.user, claims.sub, approved)) return null;
+      if (error || !admitsGoogleUser(data.user, session.subject, approved)) return null;
     }
-    return { ...session, issuer: claims.iss, subject: claims.sub, token };
+    return { ...session, token };
+  }
+
+  async function readProviderTokens() {
+    if (trust) {
+      const stored = new Map(
+        ((await cookies.getAll()) ?? []).map(({ name, value }) => [name, value]),
+      );
+      const cookie = await combineChunks(trust.cookieName, (key) => stored.get(key) ?? null);
+      if (!cookie?.startsWith("base64-") || cookie.length > 32_768) return null;
+      try {
+        // Read the token only. Identity and expiry come from the verified JWT.
+        return providerTokens(JSON.parse(stringFromBase64URL(cookie.slice(7))));
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   async function currentSession(admit = true) {
+    if (trust) {
+      const tokens = await readProviderTokens();
+      return tokens ? verifiedSession(tokens.access_token, admit) : null;
+    }
     const { data, error } = await auth.getSession();
     return error || !data.session ? null : verifiedSession(data.session.access_token, admit);
   }
@@ -252,9 +333,40 @@ export function createSupabaseComAccess(
         await auth.signOut({ scope: "local" });
         return false;
       },
-      async verifiedAccessToken() {
+      async verifiedAccessToken(completion) {
         const session = await currentSession();
-        return session?.assurance === "aal2" ? session.token : null;
+        if (session?.assurance !== "aal2") return null;
+        if (
+          !trust ||
+          !("expiresAt" in session) ||
+          typeof session.expiresAt !== "number" ||
+          session.expiresAt - Date.now() >= 90_000
+        )
+          return session.token;
+        if (!completion || !(await trust.authorizeRefresh(session.token, completion))) return null;
+        const stored = await readProviderTokens();
+        if (!stored || stored.access_token !== session.token) return null;
+        const refresh = await fetcher(origin + "/auth/v1/token?grant_type=refresh_token", {
+          method: "POST",
+          cache: "no-store",
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+          headers: { apikey: config.supabasePublishableKey, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: stored.refresh_token }),
+        });
+        if (!refresh.ok) return null;
+        const rotated = providerTokens(await refresh.json());
+        if (!rotated) return null;
+        const fresh = await verifiedSession(rotated.access_token, true);
+        if (
+          fresh?.assurance !== "aal2" ||
+          fresh.issuer !== session.issuer ||
+          fresh.subject !== session.subject ||
+          fresh.providerSessionId !== session.providerSessionId
+        )
+          return null;
+        const { error } = await auth.setSession(rotated);
+        return error ? null : fresh.token;
       },
       async signOut() {
         const { error } = await auth.signOut({ scope: "local" });
@@ -267,6 +379,10 @@ export function createSupabaseComAccess(
     ...access,
     currentSession,
     exchangedSession: () => exchanged,
+    async findTotpFactor() {
+      const { data, error } = await auth.mfa.listFactors();
+      return error ? null : (data.totp.find((factor) => factor.status === "verified")?.id ?? null);
+    },
     async completeMfa(factorId: string, code: string) {
       const { data, error } = await auth.mfa.challengeAndVerify({ factorId, code });
       return error || !data ? null : verifiedSession(data.access_token, true);

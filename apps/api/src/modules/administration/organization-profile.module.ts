@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  sessionExpiryHeader,
   sessionProofHeader,
   type createSessionTrust,
   type ErpSessionBinding,
@@ -43,6 +44,7 @@ export interface ProfileAuditEvent {
   readonly decision: "allow" | "deny";
   readonly reason: "authorized" | "invalid_identity" | "access_denied" | "access_unavailable";
   readonly correlationId: string;
+  readonly eventKind?: "CANDIDATE_ISSUED" | "ERP_ADMISSION" | "ACTIVITY" | "REFRESH_CHECK";
   readonly actorId?: string;
   readonly organizationId?: string;
   readonly unitId?: string;
@@ -50,6 +52,7 @@ export interface ProfileAuditEvent {
 }
 
 export interface ProfileDecisionStore {
+  readonly environment?: string;
   inSnapshot<T>(
     work: (
       source: ProfileAccessSource & {
@@ -71,6 +74,7 @@ type SyntheticProfileOptions = {
   readonly store: ProfileDecisionStore;
   readonly functionalSession?: {
     readonly trust: ReturnType<typeof createSessionTrust>;
+    readonly apiHost?: string;
     readonly verifyForLogout: ProfileIdentityVerifier["verifyBearer"];
   };
 } & ({ readonly trust: TrustedJwks } | { readonly verifier: ProfileIdentityVerifier });
@@ -105,12 +109,29 @@ class OrganizationProfileGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const http = context.switchToHttp();
-    const request = http.getRequest<{ method: string; headers: { authorization?: string } }>();
+    const request = http.getRequest<{
+      method: string;
+      headers: Record<string, string | undefined>;
+    }>();
     const response = http.getResponse<{ setHeader(name: string, value: string): void }>();
     const correlationId = randomUUID();
     response.setHeader("Cache-Control", cacheControl);
     response.setHeader("X-Correlation-Id", correlationId);
     if (request.method !== "GET") throw new MethodNotAllowedException();
+    const functional = this.options.functionalSession;
+    const readProof =
+      functional?.apiHost && request.headers.authorization
+        ? await functional.trust.verify(
+            "read",
+            request.headers.authorization,
+            request.headers[sessionProofHeader],
+          )
+        : null;
+    if (
+      functional?.apiHost &&
+      (request.headers.host !== functional.apiHost || !readProof?.completion)
+    )
+      throw new ForbiddenException();
 
     const event: Pick<ProfileAuditEvent, "timestamp" | "action" | "correlationId"> = {
       timestamp: new Date().toISOString(),
@@ -166,17 +187,52 @@ class OrganizationProfileGuard implements CanActivate {
     try {
       allowed = await this.options.store.inSnapshot(async (source) => {
         const account = await source.findAccount(identity);
-        const allowed =
+        const scoped =
           account !== null &&
-          (await canReadProfile(source, account, this.options.scope, Date.now())) &&
-          (!this.options.functionalSession ||
-            (binding !== null &&
-              (await requiredRegistry(source.sessions).isActive(binding, account.organizationId))));
+          (await canReadProfile(source, account, this.options.scope, Date.now()));
+        const registry = scoped && binding && functional ? requiredRegistry(source.sessions) : null;
+        const admission =
+          registry && binding && account && readProof?.completion
+            ? await registry.useCompletion?.(binding, account.organizationId, readProof.completion)
+            : null;
+        const allowed =
+          scoped &&
+          (!functional ||
+            (functional.apiHost
+              ? !!admission
+              : !!(
+                  registry &&
+                  binding &&
+                  account &&
+                  (await registry.isActive(binding, account.organizationId))
+                )));
         denied = !allowed;
         auditAttempted = true;
+        if (allowed && admission === "first") {
+          await source.record({
+            ...auditEvent("allow", "authorized", account),
+            eventKind: "ERP_ADMISSION",
+          });
+        }
         await source.record(
           auditEvent(allowed ? "allow" : "deny", allowed ? "authorized" : "access_denied", account),
         );
+        if (
+          allowed &&
+          readProof?.completion &&
+          binding &&
+          account &&
+          (Date.now() - readProof.signedAt >= 15_000 ||
+            !(await registry?.useCompletion?.(
+              binding,
+              account.organizationId,
+              readProof.completion,
+            )) ||
+            !(await canReadProfile(source, account, this.options.scope, Date.now())))
+        ) {
+          denied = true;
+          throw new ForbiddenException();
+        }
         return allowed;
       });
     } catch {
@@ -203,14 +259,22 @@ class OrganizationProfileSessionController {
     @Param("action") action: string,
     @Headers("authorization") bearer: string | undefined,
     @Headers(sessionProofHeader) header: unknown,
+    @Headers("host") host: string | undefined,
     @Res({ passthrough: true }) response: { setHeader(name: string, value: string): void },
   ): Promise<void> {
     response.setHeader("Cache-Control", cacheControl);
     const functional = this.options.functionalSession;
-    if (!functional || (action !== "issue" && action !== "activity" && action !== "logout")) {
+    if (
+      !functional ||
+      (action !== "issue" &&
+        action !== "activity" &&
+        action !== "logout" &&
+        !(functional.apiHost && action === "refresh"))
+    ) {
       throw new NotFoundException();
     }
     if (!bearer || bearer.length > 16_384) throw new UnauthorizedException();
+    if (functional.apiHost && host !== functional.apiHost) throw new ForbiddenException();
     const proof = await functional.trust.verify(action, bearer, header);
     if (!proof) throw new ForbiddenException();
 
@@ -226,7 +290,15 @@ class OrganizationProfileSessionController {
     }
     if (!binding) throw new UnauthorizedException();
     const verified = binding;
-    let changed: boolean;
+    const flow = proof.flow;
+    if (
+      (action === "issue" && this.options.store.environment !== undefined && !flow) ||
+      (flow &&
+        (flow.providerSessionId !== verified.providerSessionId || flow.expiresAt <= Date.now()))
+    ) {
+      throw new ForbiddenException();
+    }
+    let changed: boolean | number;
     try {
       changed = await this.options.store.inSnapshot(async (source) => {
         const sessions = requiredRegistry(source.sessions);
@@ -234,34 +306,86 @@ class OrganizationProfileSessionController {
         const account = await source.findAccount(verified);
         const scope = this.options.scope;
         if (!account || !(await canReadProfile(source, account, scope, Date.now()))) return false;
-        const written =
-          action === "issue"
-            ? await sessions.issue(verified, account.organizationId, proof.id, proof.signedAt)
-            : await sessions.recordActivity(verified, account.organizationId, proof.signedAt);
+        const completion = proof.completion;
+        let written: boolean | undefined;
+        if (flow) {
+          if (flow.expiresAt <= Date.now()) return false;
+          written = await sessions.issueForFlow?.(
+            verified,
+            account.organizationId,
+            proof.id,
+            proof.signedAt,
+            flow,
+          );
+        } else if (action === "refresh") {
+          written = !!completion;
+        } else {
+          written =
+            action === "issue"
+              ? await sessions.issue(verified, account.organizationId, proof.id, proof.signedAt)
+              : await sessions.recordActivity(
+                  verified,
+                  account.organizationId,
+                  proof.signedAt,
+                  completion,
+                );
+        }
         if (!written) return false;
+        const admission = completion
+          ? await sessions.useCompletion?.(verified, account.organizationId, completion)
+          : null;
+        if (completion && !admission) throw new ForbiddenException();
         // Recheck grant validity after any registry lock wait. Throw to roll back the write.
         if (!(await canReadProfile(source, account, scope, Date.now()))) {
           throw new ForbiddenException();
         }
-        await source.record({
+        const audit: ProfileAuditEvent = {
           id: randomUUID(),
           timestamp: new Date().toISOString(),
           action: organizationProfilePermission,
           decision: "allow",
           reason: "authorized",
-          correlationId: randomUUID(),
+          correlationId: flow ? proof.id : randomUUID(),
           actorId: account.id,
           organizationId: account.organizationId,
           unitId: scope.unitId,
           locationId: scope.locationId,
+        };
+        if (admission === "first") {
+          await source.record({ ...audit, id: randomUUID(), eventKind: "ERP_ADMISSION" });
+        }
+        await source.record({
+          ...audit,
+          ...(flow
+            ? { eventKind: "CANDIDATE_ISSUED" as const }
+            : completion
+              ? {
+                  eventKind:
+                    action === "refresh" ? ("REFRESH_CHECK" as const) : ("ACTIVITY" as const),
+                }
+              : {}),
         });
+        if (flow) {
+          const expiry = await sessions.checkFlowIssue?.(verified, proof.id, proof.signedAt, flow);
+          if (!expiry || flow.expiresAt <= Date.now()) throw new ForbiddenException();
+          return expiry;
+        }
+        if (
+          completion &&
+          (Date.now() - proof.signedAt >= 15_000 ||
+            !(await sessions.useCompletion?.(verified, account.organizationId, completion)) ||
+            !(await canReadProfile(source, account, scope, Date.now())))
+        )
+          throw new ForbiddenException();
         return true;
       });
     } catch (error) {
       if (error instanceof ForbiddenException) throw error;
       throw new ServiceUnavailableException();
     }
-    if (!changed) throw new ForbiddenException();
+    if (!changed || (flow && flow.expiresAt <= Date.now())) throw new ForbiddenException();
+    if (flow && typeof changed === "number")
+      response.setHeader(sessionExpiryHeader, String(changed));
   }
 }
 

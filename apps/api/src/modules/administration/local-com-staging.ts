@@ -4,6 +4,12 @@ import {
   parseGoogleEmailAllowlist,
 } from "@hsf/auth/google-admission";
 import { createSessionTrust } from "@hsf/auth/session-trust";
+import { createEs256Verifier } from "@hsf/auth/es256";
+import {
+  comEnvironment,
+  synchronizedGoogleRoster,
+  type ReadEnrollmentRoster,
+} from "@hsf/auth/com-integration";
 import { JwksVerifier, type TrustedJwks } from "../auth/jwks-verifier.js";
 import {
   SyntheticOrganizationProfileModule,
@@ -18,6 +24,12 @@ interface LocalComApiConfig {
   readonly scope: ProfileScope;
   readonly store: ProfileDecisionStore;
   readonly sessionKey: Uint8Array;
+  readonly integration?: {
+    readonly environment: string;
+    readonly webOrigin: string;
+    readonly apiOrigin: string;
+    readonly readEnrollmentRoster: ReadEnrollmentRoster;
+  };
 }
 
 const keyLifetimeMs = 15_000;
@@ -82,15 +94,22 @@ function localGoogleVerifier(
     }
   }
 
-  const verifySignedBearer: ProfileIdentityVerifier["verifyBearer"] = async (authorization) => {
-    if (!authorization || authorization.length > 16_384) return null;
-    return (await trustedVerifier()).verifyBearer(authorization);
-  };
+  const verifySignedBearer: ProfileIdentityVerifier["verifyBearer"] = config.integration
+    ? createEs256Verifier(issuer, config.supabasePublishableKey, fetcher)
+    : async (authorization) => {
+        if (!authorization || authorization.length > 16_384) return null;
+        return (await trustedVerifier()).verifyBearer(authorization);
+      };
   return {
     verifySignedBearer,
     async verifyBearer(authorization) {
       if (!authorization || authorization.length > 16_384) return null;
-      const approved = parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS);
+      const approved = config.integration
+        ? await synchronizedGoogleRoster(
+            process.env.HSF_ALLOWED_GOOGLE_EMAILS,
+            config.integration.readEnrollmentRoster,
+          )
+        : parseGoogleEmailAllowlist(process.env.HSF_ALLOWED_GOOGLE_EMAILS);
       if (!approved) return null;
       const identity = await verifySignedBearer(authorization);
       if (!identity) return null;
@@ -107,13 +126,20 @@ export function createLocalComApiModule(config: LocalComApiConfig, fetcher: type
   if (process.env.NODE_ENV !== "test") {
     throw new Error("Local COM API requires the test environment");
   }
+  const integration = config.integration;
+  const context =
+    integration && comEnvironment({ ...integration, supabaseOrigin: config.supabaseOrigin });
+  if (integration && config.store.environment !== integration.environment) {
+    throw new Error("COM database context mismatch");
+  }
   const verifier = localGoogleVerifier(config, fetcher);
   return SyntheticOrganizationProfileModule.register({
     scope: config.scope,
     store: config.store,
     verifier,
     functionalSession: {
-      trust: createSessionTrust(config.sessionKey),
+      trust: createSessionTrust(config.sessionKey, Date.now, context),
+      ...(integration ? { apiHost: new URL(integration.apiOrigin).host } : {}),
       verifyForLogout: verifier.verifySignedBearer,
     },
   });

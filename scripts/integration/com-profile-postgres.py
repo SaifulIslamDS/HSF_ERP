@@ -15,12 +15,22 @@ import time
 
 BASELINE = "c8d610f7409bb876168d3ab784cba8fbdfdb42e0"
 COM_BASELINE = "3cef3df82231f32f3774afaba2b13ad0d0ad3ce8"
+SESSION_BASELINE = "b4fb2134834644647e24a3359af0c269e6d0b250"
 HOST = "127.0.0.1"
 REPO = Path(__file__).resolve().parents[2]
 PACKAGE = REPO / "packages/database"
 SCHEMA = PACKAGE / "prisma/schema.prisma"
 PROPOSAL = REPO / "docs/codex/COM-PROFILE-MIGRATION-PROPOSAL.md"
 SESSION_PROPOSAL = REPO / "docs/codex/ERP-SESSION-MIGRATION-PROPOSAL.md"
+ENVIRONMENT_PROPOSAL = REPO / "docs/codex/COM-ENVIRONMENT-AND-FLOW-MIGRATION-PROPOSAL.md"
+ENROLLMENT_PROPOSAL = REPO / "docs/codex/COM-GOOGLE-ENROLLMENT-PROPOSAL.md"
+MIGRATION_HASHES = (
+    "8757c4a8c811e0d6f4216ea053e0d87b7a9ed240442de7fed920154c36568a10",
+    "fe2c1e6379f5b9f4df664bcb35a9c7a998fdc76e11ce71c0727cd84e38010a60",
+    "a44225a1515e7a0b6471c10431d673a60dd00ab969f6ba28c4203b9d04af7e96",
+    "bcd5bee21e24cdbcb070044855b604b46e73fbbc5b153c686da8a698f1e74342",
+    "fe65cdf45072e312b3250663fde9e105c5c449367ba7459fde1a7b2a29a93250",
+)
 APP_DATABASE_VARIABLES = {"DATABASE_URL", "DIRECT_URL", "DB_URL", "DIRECT_DATABASE_URL", "SHADOW_DATABASE_URL"}
 
 
@@ -75,6 +85,7 @@ class DisposablePostgres:
         self.cluster = f"hsf_com_{label}"
         self.database = f"hsf_com_test_{label}"
         self.restore_database = f"hsf_com_restore_{label}"
+        self.bound_databases = {name: f"hsf_com_{name}_{label}" for name in ("alpha", "beta")}
         self.roles = {role: f"{role}_{label}" for role in ("owner", "runtime", "auditor")}
         self.passwords = {role: secrets.token_urlsafe(24) for role in self.roles}
 
@@ -108,7 +119,8 @@ class DisposablePostgres:
         return process.stdout.strip()
 
     def target(self, database, role):
-        require(database in ("postgres", self.database, self.restore_database), "Unexpected database")
+        require(database in ("postgres", self.database, self.restore_database, *self.bound_databases.values()),
+                "Unexpected database")
         require(role in self.roles, "Unexpected database role")
         return [
             f"--host={HOST}", f"--port={self.port}", f"--dbname={database}",
@@ -232,13 +244,20 @@ $target$;
         self.prisma = ["node", prisma, "migrate", "diff", "--config", PACKAGE / "prisma.config.ts"]
         baseline = self.root / "baseline.prisma"
         com_schema = self.root / "com.prisma"
+        self.session_schema = self.root / "accepted-session.prisma"
         bootstrap = self.root / "bootstrap.sql"
         delta = self.root / "delta.sql"
         session = self.root / "session.sql"
+        environment = self.root / "environment.sql"
+        enrollment = self.root / "enrollment.sql"
         baseline.write_text(self.run(["git", "show", f"{BASELINE}:packages/database/prisma/schema.prisma"]) + "\n",
                             encoding="utf-8")
         com_schema.write_text(self.run(["git", "show", f"{COM_BASELINE}:packages/database/prisma/schema.prisma"]) + "\n",
                               encoding="utf-8")
+        self.session_schema.write_text(
+            self.run(["git", "show", f"{SESSION_BASELINE}:packages/database/prisma/schema.prisma"]) + "\n",
+            encoding="utf-8",
+        )
         fake_env = {
             "DATABASE_URL": "postgresql://placeholder:placeholder@127.0.0.1:1/placeholder",
             "CHECKPOINT_DISABLE": "1",
@@ -249,7 +268,8 @@ $target$;
         bootstrap.write_text(bootstrap_sql + "\n", encoding="utf-8")
         for initial, final, proposal, output in (
             (baseline, com_schema, PROPOSAL, delta),
-            (com_schema, SCHEMA, SESSION_PROPOSAL, session),
+            (com_schema, self.session_schema, SESSION_PROPOSAL, session),
+            (self.session_schema, SCHEMA, ENVIRONMENT_PROPOSAL, environment),
         ):
             expected = self.run(
                 [*self.prisma, "--from-schema", initial, "--to-schema", final, "--script"], extra_env=fake_env,
@@ -257,19 +277,27 @@ $target$;
             fences = re.findall(r"(?ms)^```sql\n(.*?)^```\s*$", proposal.read_text(encoding="utf-8"))
             require(len(fences) == 1 and expected in fences[0], f"{proposal.name} differs from the Prisma DDL delta")
             output.write_text(fences[0], encoding="utf-8")
-        return bootstrap, delta, session
+        fences = re.findall(r"(?ms)^```sql\n(.*?)^```\s*$", ENROLLMENT_PROPOSAL.read_text(encoding="utf-8"))
+        require(len(fences) == 1, "Expected one reviewed enrollment SQL fence")
+        enrollment.write_text(fences[0], encoding="utf-8")
+        scripts = (bootstrap, delta, session, environment, enrollment)
+        for script, expected in zip(scripts, MIGRATION_HASHES, strict=True):
+            actual = hashlib.sha256(script.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+            require(actual == expected, f"Unexpected offline SQL hash: {script.name} {actual}")
+            print(f"PREPARED {script.name} SHA256 {actual} (UTF-8 LF SQL)", flush=True)
+        return scripts
 
-    def apply_delta(self, source):
+    def apply_delta(self, source, database=None):
         script = source.read_text(encoding="utf-8")
         digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
         print(f"MIGRATION {source.name} SHA256 {digest} (UTF-8 LF SQL)", flush=True)
-        self.sql(script)
+        self.sql(script, database=database)
 
     def verify_catalog(self):
         self.sql("SELECT 1;")
         owner_url = f"postgresql://{self.roles['owner']}:{self.passwords['owner']}@{HOST}:{self.port}/{self.database}?schema=public"
         self.run(
-            [*self.prisma, "--from-config-datasource", "--to-schema", SCHEMA, "--exit-code"],
+            [*self.prisma, "--from-config-datasource", "--to-schema", self.session_schema, "--exit-code"],
             extra_env={"DATABASE_URL": owner_url, "CHECKPOINT_DISABLE": "1"},
         )
 
@@ -279,19 +307,20 @@ $target$;
             f"PASSWORD {sql_literal(self.passwords[role])};" for role in ("runtime", "auditor")
         ))
 
-    def apply_privileges(self, delta):
+    def apply_privileges(self, delta, database=None, runtime_role="runtime", audit_role="auditor"):
         template = delta.split("-- GRANT SELECT (id, issuer", 1)[1].split("-- Use separate", 1)[0]
         template = "GRANT SELECT (id, issuer" + "\n".join(
             line.removeprefix("-- ") for line in template.splitlines() if line
         )
-        runtime, auditor = self.roles["runtime"], self.roles["auditor"]
+        database = database or self.database
+        runtime, auditor = self.roles[runtime_role], self.roles[audit_role]
         self.sql(f"""
-REVOKE CONNECT, TEMP ON DATABASE {self.database} FROM PUBLIC;
-GRANT CONNECT ON DATABASE {self.database} TO {runtime}, {auditor};
+REVOKE CONNECT, TEMP ON DATABASE {database} FROM PUBLIC;
+GRANT CONNECT ON DATABASE {database} TO {runtime}, {auditor};
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO {runtime}, {auditor};
 GRANT SELECT ON com_profile_audits TO {auditor};
-""" + template.replace("com_test_runtime", runtime) + "\n")
+""" + template.replace("com_test_runtime", runtime) + "\n", database=database)
 
     def run_http(self, mode="com"):
         self.sql("SELECT 1;")
@@ -580,9 +609,172 @@ def run_matrix(cluster, bootstrap, delta, session):
     cluster.verify_session_recovery()
 
 
+def run_deadline_matrix(cluster, migrations):
+    label = cluster.cluster.removeprefix("hsf_com_")
+    for environment, database in cluster.bound_databases.items():
+        kinds = ("api", "web", "provisioner", "audit", "hook", "client")
+        for kind in kinds:
+            slot = f"{kind}_{environment}"
+            cluster.roles[slot] = f"{slot}_{label}"
+            cluster.passwords[slot] = secrets.token_urlsafe(24)
+        roles = {kind: cluster.roles[f"{kind}_{environment}"] for kind in kinds}
+        cluster.sql(f"CREATE DATABASE {database};", database="postgres")
+        cluster.sql(f"REVOKE CONNECT, TEMP ON DATABASE {database} FROM PUBLIC;", database=database)
+        cluster.sql("\n".join(
+            f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT "
+            f"PASSWORD {sql_literal(cluster.passwords[f'{kind}_{environment}'])};"
+            for kind, role in roles.items()
+        ), database=database)
+        for script in migrations:
+            cluster.apply_delta(script, database=database)
+        api, web, hook = (roles[key] for key in ("api", "web", "hook"))
+        cluster.apply_privileges(migrations[1].read_text(encoding="utf-8"), database,
+                                 f"api_{environment}", f"audit_{environment}")
+        cluster.sql(f"""
+INSERT INTO public.com_environment_bindings(environment,"database",api_role,web_role)
+  VALUES ({sql_literal(environment)}, {sql_literal(database)}, {sql_literal(api)}, {sql_literal(web)});
+GRANT CONNECT ON DATABASE {database} TO {web}, {hook}, {roles['provisioner']}, {roles['client']};
+GRANT USAGE ON SCHEMA public TO {web}, {roles['provisioner']}, {roles['client']};
+GRANT USAGE ON SCHEMA hsf_auth_private TO {hook}, {roles['provisioner']};
+GRANT SELECT, INSERT, DELETE ON hsf_auth_private.com_google_roster TO {roles['provisioner']};
+GRANT SELECT, UPDATE (enabled) ON hsf_auth_private.com_roster_control TO {roles['provisioner']};
+GRANT EXECUTE ON FUNCTION hsf_auth_private.com_before_user_created(jsonb) TO {hook};
+GRANT EXECUTE ON FUNCTION public.hsf_create_com_flow(text,text,text,text,text,text,timestamptz,text,uuid,uuid),
+  public.hsf_consume_com_flow(text,text,text,text,text,text) TO {web};
+GRANT EXECUTE ON FUNCTION public.hsf_com_environment_matches(text,text),
+  public.hsf_com_issued_until(text,uuid,text,text,uuid,bigint,bigint,text,text),
+  public.hsf_issue_com_erp_session(text,uuid,text,text,uuid,uuid,uuid,bigint,bigint,text,text),
+  public.hsf_use_com_completion(text,text,text,uuid,uuid,text,text),
+  public.hsf_record_com_activity(text,text,text,uuid,uuid,bigint,text,text),
+  public.hsf_revoke_erp_session(text,text,uuid) TO {api};
+GRANT EXECUTE ON FUNCTION public.hsf_read_com_roster(text,text) TO {api}, {web};
+INSERT INTO organizations (id,legal_name,short_name,updated_at)
+  VALUES ({u(1)},'Synthetic Bound Organization','Synthetic',now());
+INSERT INTO users (id,organization_id,email,display_name,status,updated_at)
+  VALUES ({u(4)},{u(1)},'reader@synthetic.invalid','Synthetic Bound Reader','ACTIVE',now());
+INSERT INTO external_identities (id,issuer,subject,organization_id,user_id)
+  VALUES ({u(20)},'https://synthetic-deadline.invalid/auth/v1',{u(30)},{u(1)},{u(4)});
+INSERT INTO permissions (id,code,module,action)
+  VALUES ({u(8)},'administration.organization.view','administration','organization.view');
+INSERT INTO roles (id,organization_id,code,name,updated_at)
+  VALUES ({u(6)},{u(1)},'SYNTHETIC_READER','Synthetic Reader',now());
+INSERT INTO user_roles (user_id,role_id) VALUES ({u(4)},{u(6)});
+INSERT INTO role_permissions (role_id,permission_id) VALUES ({u(6)},{u(8)});
+INSERT INTO locations (id,organization_id,code,name,type,updated_at)
+  VALUES ({u(3)},{u(1)},'HEAD_OFFICE','Synthetic Head Office','OFFICE',now());
+INSERT INTO operational_units (id,organization_id,code,status)
+  VALUES ({u(2)},{u(1)},'COM','ACTIVE');
+INSERT INTO operational_unit_locations (organization_id,unit_id,location_id,status)
+  VALUES ({u(1)},{u(2)},{u(3)},'ACTIVE');
+INSERT INTO com_profile_grants (id,organization_id,unit_id,location_id,user_id,role_id,status)
+  VALUES ({u(21)},{u(1)},{u(2)},{u(3)},{u(4)},{u(6)},'ACTIVE');
+INSERT INTO com_profile_releases (environment,organization_id,unit_id,location_id,route)
+  VALUES ('ISOLATED_TEST',{u(1)},{u(2)},{u(3)},'/api/v1/administration/organization-profile');
+""", database=database)
+    cluster.sql("SELECT 1;")
+    configuration = {
+        "cluster": cluster.cluster, "root": str(cluster.data), "port": cluster.port,
+        "databases": cluster.bound_databases, "users": cluster.roles, "passwords": cluster.passwords,
+    }
+    result = cluster.run(
+        ["node", Path(__file__).with_name("com-deadline-postgres.mjs")],
+        input_text=json.dumps(configuration), extra_env={"NODE_ENV": "test"}, raw=True,
+    )
+    print(cluster.redact(result.stdout).strip(), flush=True)
+    require(result.returncode == 0, cluster.redact(result.stderr).strip() or
+            f"Environment deadline runner exited {result.returncode}")
+    web = REPO / "apps/web/node_modules/vitest/vitest.mjs"
+    require(web.is_file(), "Installed web runner is missing")
+    modeled = cluster.run(
+        ["node", web, "--root", REPO / "apps/web", "run", "src/lib/erp-entry.integration.test.ts"],
+        raw=True,
+    )
+    print(cluster.redact(modeled.stdout).strip(), flush=True)
+    require(modeled.returncode == 0, cluster.redact(modeled.stderr).strip() or "Modeled web acceptance failed")
+    mark("R4 LC-02 real committed candidate checked by bound API runner, modeled web delays omit completion cookie")
+    verify_bound_recovery(cluster)
+
+
+def verify_bound_recovery(cluster):
+    alpha = cluster.bound_databases["alpha"]
+    sibling = cluster.restore_database
+    flow = u(9811)
+    callback = "'https://web-alpha.com-test.invalid/auth/com/callback'"
+    digest = "'a' || repeat('a',63)"
+    arguments = f"'alpha',{flow},'callback',{callback},repeat('b',64),{digest}"
+    recovery_provider = u(9820)
+    recovery_where = f"WHERE provider_session_id={recovery_provider}"
+    active = f"SELECT revoked_at IS NULL FROM erp_sessions {recovery_where};"
+    cluster.sql("UPDATE com_profile_releases SET state='DISABLED';", database=alpha)
+    require(cluster.sql(f"SELECT hsf_create_com_flow({arguments},clock_timestamp()+interval '4 minutes',NULL,NULL,NULL);",
+                        database=alpha, role="web_alpha") == "t", "Could not create pre-backup flow")
+    fingerprint = """
+SELECT b.environment || '|' || b."database" || '|' ||
+  (SELECT md5(coalesce(string_agg(to_jsonb(a)::text, ',' ORDER BY id),'')) FROM com_profile_audits a)
+  FROM com_environment_bindings b;
+"""
+    before = cluster.sql(fingerprint, database=alpha)
+    require(cluster.sql(active, database=alpha) == "t", "Expected active pre-backup session")
+    dump = cluster.root / "environment-pre-consumption.dump"
+    restored = cluster.root / "environment-pre-consumption.sql"
+    cluster.run([cluster.program("pg_dump"), "-w", "--format=custom", "--file", dump,
+                 *cluster.target(alpha, "owner")], extra_env=cluster.target_environment("owner"))
+    consume = f"SELECT count(*) FROM hsf_consume_com_flow({arguments});"
+    require(cluster.sql(consume, database=alpha, role="web_alpha") == "1", "Pre-backup flow was not consumed")
+    require(cluster.sql(f"SELECT hsf_revoke_erp_session('https://synthetic-deadline.invalid/auth/v1',{u(30)},{recovery_provider});",
+                        database=alpha, role="api_alpha") == "t", "Could not revoke post-backup session")
+    require(cluster.sql(active, database=alpha) == "f", "Post-backup revocation did not persist")
+    mark("R4 R-02 guarded backup preceded flow consumption and session revocation")
+    revoked = cluster.sql("SELECT count(*) FROM erp_sessions WHERE revoked_at IS NOT NULL;", database=alpha)
+    require(int(revoked) >= 2, "Missing durable revocation fixtures")
+    cluster.stop()
+    cluster.start()
+    require(cluster.sql(fingerprint, database=alpha) == before and
+            cluster.sql(consume, database=alpha, role="web_alpha") == "0" and
+            cluster.sql(active, database=alpha) == "f" and
+            cluster.sql("SELECT count(*) FROM erp_sessions WHERE revoked_at IS NOT NULL;", database=alpha) == revoked,
+            "Restart lost environment, replay denial, audit or revocation")
+    mark("R4 R-01 restart preserves consumed flows, audit, environment and session revocation")
+    cluster.run([cluster.program("pg_restore"), "--exit-on-error", "--file", restored, dump])
+    cluster.sql("SELECT 1;", database=sibling)
+    cluster.sql(f"DROP DATABASE {sibling};", database="postgres")
+    cluster.sql(f"CREATE DATABASE {sibling};", database="postgres")
+    cluster.sql(f"REVOKE CONNECT, TEMP ON DATABASE {sibling} FROM PUBLIC;", database=sibling)
+    cluster.sql(restored.read_text(encoding="utf-8"), database=sibling, atomic=True)
+    require(cluster.sql(fingerprint, database=sibling) == before, "Restored audit or binding differs from backup")
+    require(cluster.sql(f"SELECT consumed_at IS NULL FROM com_auth_flows WHERE id={flow};", database=sibling) == "t",
+            "Backup did not rewind the consumed flow")
+    require(cluster.sql(active, database=sibling) == "t",
+            "Backup did not rewind the later session revocation")
+    require(cluster.sql("SELECT state FROM com_profile_releases;", database=sibling) == "DISABLED",
+            "Restored release must remain disabled")
+    for role in ("api_alpha", "web_alpha"):
+        refusal = cluster.sql("SELECT 1;", database=sibling, role=role, guarded=False, raw=True)
+        require(refusal.returncode != 0 and "does not have CONNECT privilege" in refusal.stderr,
+                "Runtime unexpectedly reached restored boundary")
+    cluster.sql("UPDATE com_profile_audits SET event_kind=event_kind;", database=sibling, expected_error="P0001")
+    mark("R4 R-03 actual sibling rewind under denied CONNECT and disabled release")
+    mark("R4 R-05 restored audit fingerprint and environment binding retained and audit mutation denied")
+    cluster.sql("""
+DELETE FROM com_auth_flows;
+UPDATE erp_sessions SET revoked_at=clock_timestamp(), revocation_reason='LOGOUT'
+  WHERE revoked_at IS NULL;
+""", database=sibling, atomic=True)
+    require(cluster.sql("SELECT count(*) FROM com_auth_flows;", database=sibling) == "0" and
+            cluster.sql("SELECT count(*) FROM erp_sessions WHERE revoked_at IS NULL;", database=sibling) == "0" and
+            cluster.sql(fingerprint, database=sibling) == before, "Restored replay state remained usable")
+    require(cluster.sql(f"SELECT count(*) FROM erp_sessions {recovery_where};", database=sibling) == "1" and
+            cluster.sql(active, database=sibling) == "f", "Replay marker removed or restored session still usable")
+    mark("R4 R-04 restored transient flows invalidated and all replay-marked sessions revoked before reopening")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", type=Path, required=True, help="Directory of trusted PostgreSQL binaries")
+    parser.add_argument("--environment-deadlines", action="store_true",
+                        help="Run the bound deadline matrix after the unchanged legacy and session matrices")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="Verify binaries, hashes and offline schema DDL without starting PostgreSQL")
     args = parser.parse_args()
     environment = isolated_environment()
     temp_parent = Path(tempfile.gettempdir()).resolve()
@@ -590,6 +782,7 @@ def main():
     bin_dir = args.pg_bin.resolve(strict=True)
     require(bin_dir.is_dir(), "PostgreSQL binary path must be a directory")
     cluster = None
+    completed = False
     try:
         with tempfile.TemporaryDirectory(prefix="hsf-com-pg-", dir=temp_parent) as raw_root:
             root = Path(raw_root).resolve()
@@ -602,19 +795,30 @@ def main():
                 require(re.search(r"\b17[.]12\b", version), f"Unsupported PostgreSQL binary: {executable}")
                 digest = hashlib.sha256(Path(cluster.program(executable)).read_bytes()).hexdigest()
                 print(f"BINARY {executable} SHA256 {digest}", flush=True)
-            bootstrap, delta, session = cluster.prepare_sql()
+            migrations = cluster.prepare_sql()
+            if args.prepare_only:
+                return
             try:
                 cluster.initialize()
                 cluster.start()
-                run_matrix(cluster, bootstrap, delta, session)
+                run_matrix(cluster, *migrations[:3])
+                if args.environment_deadlines:
+                    run_deadline_matrix(cluster, migrations)
+                completed = True
             finally:
                 cluster.stop()
     finally:
         if cluster is not None:
-            with socket.socket() as probe:
-                require(probe.connect_ex((HOST, cluster.port)) != 0, "Residual loopback listener")
+            if not args.prepare_only:
+                with socket.socket() as probe:
+                    require(probe.connect_ex((HOST, cluster.port)) != 0, "Residual loopback listener")
             require(not cluster.root.exists(), "Residual temporary storage")
-            print("Disposable server stopped, no loopback listener, and temporary storage removed.", flush=True)
+            if args.prepare_only:
+                print("Offline preparation complete, no server started, temporary storage removed.", flush=True)
+            else:
+                print("Disposable server stopped, no loopback listener, and temporary storage removed.", flush=True)
+                if completed and args.environment_deadlines:
+                    mark("R4 R-06 guarded teardown verified closed listener and removed storage")
 
 
 if __name__ == "__main__":

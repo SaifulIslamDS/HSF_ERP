@@ -18,6 +18,14 @@
     "./session-trust": {
       "types": "./src/session-trust.ts",
       "import": "./dist/session-trust.js"
+    },
+    "./es256": {
+      "types": "./src/es256.ts",
+      "import": "./dist/es256.js"
+    },
+    "./com-integration": {
+      "types": "./src/com-integration.ts",
+      "import": "./dist/com-integration.js"
     }
   },
   "scripts": {

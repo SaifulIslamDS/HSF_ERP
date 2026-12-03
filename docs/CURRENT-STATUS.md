@@ -365,9 +365,84 @@ binding. Hosted database access, migration, OAuth, enrollment and
 activation still require separate approval. See the
 [hosting revision](decisions/ADR-0005-supabase-auth-and-postgresql-hosting.md).
 
-The 3 December COM technical pilot remains conditional. Cashbook remains the
-first planned operational transactional pilot under its separate approvals.
+The 3 December 2026 COM technical pilot target was missed. The pilot stays
+disabled pending hosted acceptance and separate release approval. Cashbook
+remains the first planned operational transactional pilot under its own
+scope and approvals.
 
 ## Current next task
 
 Follow `docs/codex/NEXT-TASK.md`.
+
+## G1-I4C-A local integration candidate
+
+The test-only path adds scoped environment service proofs, shared
+one-time PKCE and MFA flows, strict ES256/P-256 verification and
+publishable-key transport. The isolated operational entry renders
+Google sign-in and TOTP prompts with the official HSF mark. Ordinary
+production routes and the PIN preview keep their existing wiring.
+
+The database boundary, shared-flow and private enrollment SQL proposals
+remain unapplied. The provider contract does not guarantee
+provider-owned Google identity evidence at the Before User Created
+hook. Signup remains closed pending an authorized provider check.
+[Controlled hosted runbook](codex/G1-I4C-A-HOSTED-INTEGRATION-RUNBOOK.md)
+
+## G1-I4C-DB-R1 local deadline candidate
+
+The unpublished environment SQL now rejects expired flow creation after
+an insert wait, retains the original callback deadline through MFA, and
+binds session issuance to the consumed provider session and browser
+context. The API and proposed database functions recheck that deadline
+through authorization, audit and deferred checks. The proposal describes
+the remaining interval between the last check and durable commit.
+The existing session migration remains byte-identical.
+
+The guarded harness now pins the accepted session schema, prepares the
+separate environment delta and includes database-measured timing cases
+for later execution. No PostgreSQL migration or live acceptance was
+performed for this revision. Independent review and separate authorization
+remain prerequisites for the fresh disposable run and hosted integration.
+
+## G1-I4C-DB-R3 independent ERP completion candidate
+
+The local environment-bound composition issues an audited candidate
+session and an independent browser completion credential. Protected data,
+qualifying activity and provider refresh require proof of that credential.
+Only timely completion prepares its secure cookie and an abandoned row
+cannot be adopted from provider state. The audit separates candidate
+issuance, proven admission and protected use. R5 later exercised these
+paths on disposable PostgreSQL. The hosted SQL remains unapplied.
+
+## G1-I4C-F local consolidation and accepted R5 evidence
+
+R4 stopped at authentication-flow creation because the installed Prisma
+PostgreSQL adapter omitted the offset when binding a JavaScript Date.
+R5 binds a validated UTC ISO string as a parameter. The existing database
+guard, original callback deadline, lifetime cap and MFA inheritance apply.
+The five reviewed SQL scripts retain their accepted hashes.
+
+On 27 November 2026 one fresh disposable PostgreSQL 17.12 run passed all
+133 numbered cases and the three separate legacy truncation subchecks.
+The compiled Prisma adapter round-tripped the exact callback and MFA
+epoch milliseconds in UTC and Asia/Dhaka, including denial at the expiry
+boundary and rejection of a 1 ms deadline extension. The database default
+was Asia/Dhaka. Compiled NestJS checked the independent completion
+credential, committed audit, revoked access and shared-issuer isolation.
+The run also exercised restart and disabled sibling restore with replay
+invalidation. The delayed web response and provider were tested with
+synthetic fixtures.
+
+The same candidate passed 173 source tests and all 16 local gates.
+Independent review verified the four export hashes and accepted the
+recorded disposable scope. G1-I4C-F consolidates the reviewed source, SQL
+proposals and regression harness locally. Ordinary production applications
+keep functional COM routes unregistered.
+
+Hosted GitHub CI passed at the pre-consolidation baseline
+`b4fb2134834644647e24a3359af0c269e6d0b250`. Synchronization of the
+consolidation requires fresh Netlify owner confirmation that the published
+deployment is locked and automatic publishing is disabled. Provider
+enrollment evidence, hosted migration and recovery, verified origins and
+release approval remain pending. See the
+[proposed December work packages](codex/NEXT-TASK.md).
