@@ -18,6 +18,18 @@
     "./com-flow-store": {
       "types": "./dist/com-flow-store.d.ts",
       "import": "./dist/com-flow-store.js"
+    },
+    "./finance-engine": {
+      "types": "./dist/finance-engine.d.ts",
+      "import": "./dist/finance-engine.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    },
+    "./demo-fixtures": {
+      "types": "./dist/demo-fixtures.d.ts",
+      "import": "./dist/demo-fixtures.js"
     }
   },
   "scripts": {
