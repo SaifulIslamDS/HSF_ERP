@@ -288,6 +288,7 @@ enum ComProfileEnvironment {
 enum ComProfileReleaseState {
   DISABLED
   TEST_APPROVED
+  PILOT_APPROVED
 }
 
 enum ComProfileAuditDecision {

@@ -1,5 +1,6 @@
 import {
   admitsGoogleUser,
+  comOrigin,
   localComOrigin,
   parseGoogleEmailAllowlist,
 } from "@hsf/auth/google-admission";
@@ -24,6 +25,8 @@ interface LocalComApiConfig {
   readonly scope: ProfileScope;
   readonly store: ProfileDecisionStore;
   readonly sessionKey: Uint8Array;
+  /** `hosted` is the separately authorized institutional pilot composition. */
+  readonly runtime?: "test" | "hosted";
   readonly integration?: {
     readonly environment: string;
     readonly webOrigin: string;
@@ -39,7 +42,8 @@ function localGoogleVerifier(
   config: LocalComApiConfig,
   fetcher: typeof fetch,
 ): ProfileIdentityVerifier & { verifySignedBearer: ProfileIdentityVerifier["verifyBearer"] } {
-  const issuer = localComOrigin(config.supabaseOrigin) + "/auth/v1";
+  const issuer =
+    (config.runtime === "hosted" ? comOrigin : localComOrigin)(config.supabaseOrigin) + "/auth/v1";
   if (!config.supabasePublishableKey.startsWith("sb_publishable_")) {
     throw new Error("Local COM requires a Supabase publishable key");
   }
@@ -123,8 +127,11 @@ function localGoogleVerifier(
 }
 
 export function createLocalComApiModule(config: LocalComApiConfig, fetcher: typeof fetch) {
-  if (process.env.NODE_ENV !== "test") {
+  if (config.runtime !== "hosted" && process.env.NODE_ENV !== "test") {
     throw new Error("Local COM API requires the test environment");
+  }
+  if (config.runtime === "hosted" && process.env.NODE_ENV !== "production") {
+    throw new Error("Hosted COM API requires the production runtime");
   }
   const integration = config.integration;
   const context =
@@ -137,6 +144,7 @@ export function createLocalComApiModule(config: LocalComApiConfig, fetcher: type
     scope: config.scope,
     store: config.store,
     verifier,
+    ...(config.runtime ? { runtime: config.runtime } : {}),
     functionalSession: {
       trust: createSessionTrust(config.sessionKey, Date.now, context),
       ...(integration ? { apiHost: new URL(integration.apiOrigin).host } : {}),

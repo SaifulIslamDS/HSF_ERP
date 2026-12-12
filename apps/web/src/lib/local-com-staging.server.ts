@@ -1,6 +1,6 @@
 ﻿import "server-only";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { localComOrigin, parseGoogleEmailAllowlist } from "@hsf/auth/google-admission";
+import { comOrigin, localComOrigin, parseGoogleEmailAllowlist } from "@hsf/auth/google-admission";
 import { createEs256Verifier } from "@hsf/auth/es256";
 import {
   comEnvironment,
@@ -23,9 +23,7 @@ import {
   type CompletionEvidence,
 } from "@hsf/auth/session-trust";
 import { NextResponse, type NextRequest } from "next/server";
-import { ComOrganizationProfile } from "../components/com-organization-profile";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderComProfileHtml } from "./com-profile-html";
 import {
   comCallbackPath,
   comProfilePath,
@@ -159,6 +157,13 @@ function entry(state: ErpEntryState, status: number) {
 export function createLocalComWebHandler(
   config: ComStagingConfig & {
     readonly sessionKey: Uint8Array;
+    /**
+     * `test` is the accepted disposable composition. `hosted` is the
+     * separately authorized institutional pilot and only builds under the
+     * production runtime.
+     */
+    readonly runtime?: "test" | "hosted";
+    readonly destinationPath?: string;
     readonly integration?: {
       readonly environment: string;
       readonly flowStore: ComFlowStore;
@@ -167,11 +172,16 @@ export function createLocalComWebHandler(
   },
   fetcher: typeof fetch,
 ) {
-  if (process.env.NODE_ENV !== "test")
+  if (config.runtime !== "hosted" && process.env.NODE_ENV !== "test")
     throw new Error("Local COM web requires the test environment");
-  const web = localComOrigin(config.webOrigin);
-  const api = localComOrigin(config.apiOrigin);
-  if (new Set([web, api, localComOrigin(config.supabaseOrigin)]).size !== 3) {
+  if (config.runtime === "hosted" && process.env.NODE_ENV !== "production")
+    throw new Error("Hosted COM web requires the production runtime");
+  // The disposable composition keeps the reserved `.invalid` isolation; the
+  // hosted composition accepts the exact approved institutional origins.
+  const origin = config.runtime === "hosted" ? comOrigin : localComOrigin;
+  const web = origin(config.webOrigin);
+  const api = origin(config.apiOrigin);
+  if (new Set([web, api, origin(config.supabaseOrigin)]).size !== 3) {
     throw new Error("Local COM requires three distinct origins");
   }
   if (!config.supabasePublishableKey.startsWith("sb_publishable_")) {
@@ -192,14 +202,14 @@ export function createLocalComWebHandler(
     ? "__Host-" + comSessionCookie + cookieSuffix
     : comSessionCookie;
   const callback = web + comCallbackPath;
-  const destination = integration ? dashboardPath : comProfilePath;
+  const destination = integration ? (config.destinationPath ?? dashboardPath) : comProfilePath;
   const trust = createSessionTrust(config.sessionKey, Date.now, context);
   const scopedConfig: ComStagingConfig = integration
     ? {
         ...config,
         environmentTrust: {
           verify: createEs256Verifier(
-            localComOrigin(config.supabaseOrigin) + "/auth/v1",
+            origin(config.supabaseOrigin) + "/auth/v1",
             config.supabasePublishableKey,
             fetcher,
           ),
@@ -276,7 +286,7 @@ export function createLocalComWebHandler(
   }
 
   return async (request: NextRequest): Promise<NextResponse> => {
-    if (process.env.NODE_ENV !== "test") return reject(404);
+    if (config.runtime !== "hosted" && process.env.NODE_ENV !== "test") return reject(404);
     const url = new URL(request.url);
     if (url.origin !== web) return reject(404);
     const path = url.pathname;
@@ -284,7 +294,7 @@ export function createLocalComWebHandler(
       ![startPath, comCallbackPath, logoutPath, comProfilePath, activityPath, mfaPath].includes(
         path,
       ) &&
-      !(integration && (path === "/" || path === dashboardPath))
+      !(integration && (path === "/" || path === dashboardPath || path === destination))
     ) {
       return reject(404);
     }
@@ -551,12 +561,19 @@ export function createLocalComWebHandler(
           if (result.state !== "allowed") {
             return reject({ "signed-out": 401, denied: 403, unavailable: 503 }[result.state]);
           }
-          const profile = renderToStaticMarkup(createElement(ComOrganizationProfile, { result }));
+          const profile = renderComProfileHtml(result);
           const activity =
             '<form method="post" action="' +
             activityPath +
             '"><button type="submit">Continue profile</button></form>';
-          return new Response(profile + activity, {
+          const signOut =
+            '<form method="post" action="' +
+            logoutPath +
+            '"><button type="submit">Sign out</button></form>';
+          const released =
+            '<nav aria-label="Released modules"><h2>Released for this session</h2><ul><li>Organization profile</li></ul>' +
+            "<p>No other module is released to this pilot. Every request is authorized by the API independently of this list.</p></nav>";
+          return new Response(profile + released + activity + signOut, {
             headers: { ...authHeaders, "Content-Type": "text/html; charset=utf-8" },
           });
         },

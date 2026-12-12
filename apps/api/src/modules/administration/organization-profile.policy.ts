@@ -22,11 +22,16 @@ export interface ProfileAccount {
   readonly status: "active" | "inactive" | "suspended";
   readonly organizationActive: boolean;
   readonly assignments: readonly ProfileAssignment[];
+  readonly displayName?: string | undefined;
+  readonly unitLabel?: string | undefined;
+  readonly locationLabel?: string | undefined;
 }
+
+export type ProfileReleaseState = "test-approved" | "pilot-approved" | "blueprint" | "disabled";
 
 export interface ProfileAccessSource {
   findAccount(identity: VerifiedIdentity): Promise<ProfileAccount | null>;
-  findRelease(scope: ProfileScope): Promise<"test-approved" | "blueprint" | "disabled" | null>;
+  findRelease(scope: ProfileScope): Promise<ProfileReleaseState | null>;
 }
 
 export async function canReadProfile(
@@ -60,5 +65,7 @@ export async function canReadProfile(
       Array.isArray(assignment.permissions) &&
       assignment.permissions.includes(organizationProfilePermission),
   );
-  return assigned && (await source.findRelease(scope)) === "test-approved";
+  if (!assigned) return false;
+  const release = await source.findRelease(scope);
+  return release === "test-approved" || release === "pilot-approved";
 }

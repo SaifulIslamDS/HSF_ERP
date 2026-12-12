@@ -46,7 +46,7 @@ interface ComSessionProvider {
 }
 
 export type ComProfileResult =
-  | { state: "allowed"; name: string; unit: string; location: string }
+  | { state: "allowed"; name: string; unit: string; location: string; synthetic: boolean }
   | { state: "signed-out" | "denied" | "unavailable" };
 
 function httpsOrigin(value: string): string {
@@ -175,7 +175,7 @@ export function createComAccess(
           !body ||
           typeof body !== "object" ||
           !("synthetic" in body) ||
-          body.synthetic !== true ||
+          typeof body.synthetic !== "boolean" ||
           !("name" in body) ||
           typeof body.name !== "string" ||
           !("unit" in body) ||
@@ -185,7 +185,13 @@ export function createComAccess(
         ) {
           return { state: "unavailable" };
         }
-        return { state: "allowed", name: body.name, unit: body.unit, location: body.location };
+        return {
+          state: "allowed",
+          name: body.name,
+          unit: body.unit,
+          location: body.location,
+          synthetic: body.synthetic,
+        };
       } catch {
         return { state: "unavailable" };
       }

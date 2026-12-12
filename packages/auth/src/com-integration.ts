@@ -1,4 +1,4 @@
-import { localComOrigin, parseGoogleEmailAllowlist } from "./google-admission.js";
+import { comOrigin, parseGoogleEmailAllowlist } from "./google-admission.js";
 import type { ErpSessionBinding } from "./session-trust.js";
 
 export const environmentName = /^[a-z][a-z0-9-]{1,23}$/;
@@ -12,7 +12,7 @@ export interface ComEnvironment {
 
 export function comEnvironment(config: ComEnvironment) {
   if (!environmentName.test(config.environment)) throw new Error("Invalid COM environment");
-  const origins = [config.webOrigin, config.apiOrigin, config.supabaseOrigin].map(localComOrigin);
+  const origins = [config.webOrigin, config.apiOrigin, config.supabaseOrigin].map(comOrigin);
   if (new Set(origins).size !== 3) throw new Error("COM origins must be distinct");
   return JSON.stringify([config.environment, ...origins]);
 }

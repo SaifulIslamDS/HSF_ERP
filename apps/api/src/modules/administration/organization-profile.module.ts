@@ -20,6 +20,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Req,
   Res,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -72,6 +73,12 @@ export interface ProfileIdentityVerifier {
 type SyntheticProfileOptions = {
   readonly scope: ProfileScope;
   readonly store: ProfileDecisionStore;
+  /**
+   * `test` keeps the accepted disposable composition. `hosted` is the
+   * separately authorized institutional pilot composition and is only ever
+   * constructed after the hosted environment has been validated.
+   */
+  readonly runtime?: "test" | "hosted";
   readonly functionalSession?: {
     readonly trust: ReturnType<typeof createSessionTrust>;
     readonly apiHost?: string;
@@ -112,6 +119,7 @@ class OrganizationProfileGuard implements CanActivate {
     const request = http.getRequest<{
       method: string;
       headers: Record<string, string | undefined>;
+      comAccount?: ProfileAccount | null;
     }>();
     const response = http.getResponse<{ setHeader(name: string, value: string): void }>();
     const correlationId = randomUUID();
@@ -184,9 +192,11 @@ class OrganizationProfileGuard implements CanActivate {
     let denied = false;
     let auditAttempted = false;
     let allowed: boolean;
+    let authorized: ProfileAccount | null = null;
     try {
       allowed = await this.options.store.inSnapshot(async (source) => {
         const account = await source.findAccount(identity);
+        if (account) authorized = account;
         const scoped =
           account !== null &&
           (await canReadProfile(source, account, this.options.scope, Date.now()));
@@ -242,6 +252,7 @@ class OrganizationProfileGuard implements CanActivate {
       throw new ServiceUnavailableException();
     }
     if (!allowed) throw new ForbiddenException();
+    request.comAccount = authorized;
     return true;
   }
 }
@@ -393,12 +404,13 @@ class OrganizationProfileSessionController {
 @UseGuards(OrganizationProfileGuard)
 class OrganizationProfileController {
   @Get()
-  read() {
+  read(@Req() request: { comAccount?: ProfileAccount | null }) {
+    const account = request.comAccount ?? null;
     return {
-      name: "Synthetic COM Organization",
-      unit: "Synthetic COM",
-      location: "Synthetic Head Office",
-      synthetic: true,
+      name: account?.displayName ?? "Synthetic COM Organization",
+      unit: account?.unitLabel ?? "Synthetic COM",
+      location: account?.locationLabel ?? "Synthetic Head Office",
+      synthetic: account?.displayName === undefined,
     };
   }
 }
@@ -406,8 +418,11 @@ class OrganizationProfileController {
 @Module({})
 export class SyntheticOrganizationProfileModule {
   static register(options: SyntheticProfileOptions): DynamicModule {
-    if (process.env.NODE_ENV !== "test") {
+    if (options.runtime !== "hosted" && process.env.NODE_ENV !== "test") {
       throw new Error("Synthetic organization profile requires the test environment");
+    }
+    if (options.runtime === "hosted" && process.env.NODE_ENV !== "production") {
+      throw new Error("Hosted organization profile requires the production runtime");
     }
 
     return {

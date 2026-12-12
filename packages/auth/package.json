@@ -26,6 +26,10 @@
     "./com-integration": {
       "types": "./src/com-integration.ts",
       "import": "./dist/com-integration.js"
+    },
+    "./hosted-environment": {
+      "types": "./src/hosted-environment.ts",
+      "import": "./dist/hosted-environment.js"
     }
   },
   "scripts": {

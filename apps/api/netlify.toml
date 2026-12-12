@@ -13,7 +13,12 @@
   includedFiles = [
     "apps/api/package.json",
     "apps/api/dist/modules/health/health.module.js",
-    "apps/api/dist/modules/health/health.controller.js"
+    "apps/api/dist/modules/health/health.controller.js",
+    "apps/api/dist/hosted/**",
+    "apps/api/dist/modules/administration/**",
+    "apps/api/dist/modules/auth/**",
+    "packages/auth/dist/**",
+    "packages/database/dist/**"
   ]
 
 [server.scale]

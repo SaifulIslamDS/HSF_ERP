@@ -5,10 +5,8 @@ import {
   sessionProofHeader,
 } from "@hsf/auth/session-trust";
 import { NextRequest } from "next/server";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ComOrganizationProfile } from "../components/com-organization-profile";
+import { renderComProfileHtml } from "./com-profile-html";
 import { comCallbackPath, comProfilePath, createComAccess } from "./com-profile.server";
 import { createLocalComWebHandler } from "./local-com-staging.server";
 import { createPreviewSessionToken, PREVIEW_ACCESS_COOKIE } from "./preview-access";
@@ -108,9 +106,7 @@ describe("COM web boundary", () => {
     const result = await createComAccess(config, provider, fetcher).loadProfile();
     expect(result).toEqual({ state: "signed-out" });
     expect(fetcher).not.toHaveBeenCalled();
-    expect(renderToStaticMarkup(createElement(ComOrganizationProfile, { result }))).not.toContain(
-      profile.name,
-    );
+    expect(renderComProfileHtml(result)).not.toContain(profile.name);
   });
 
   it.each([
@@ -122,17 +118,15 @@ describe("COM web boundary", () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json(profile, { status }));
     const result = await createComAccess(config, mockProvider(), fetcher).loadProfile();
     expect(result).toEqual({ state });
-    expect(renderToStaticMarkup(createElement(ComOrganizationProfile, { result }))).not.toContain(
-      profile.name,
-    );
+    expect(renderComProfileHtml(result)).not.toContain(profile.name);
   });
 
-  it("fails closed on a cacheable or non-synthetic API response", async () => {
+  it("fails closed on a cacheable or malformed API response", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(profile))
       .mockResolvedValueOnce(
-        Response.json({ ...profile, synthetic: false }, { headers: { "Cache-Control": noStore } }),
+        Response.json({ ...profile, synthetic: "true" }, { headers: { "Cache-Control": noStore } }),
       );
     const access = createComAccess(config, mockProvider(), fetcher);
     expect(await access.loadProfile()).toEqual({ state: "unavailable" });
@@ -154,7 +148,7 @@ describe("COM web boundary", () => {
     expect(options?.cache).toBe("no-store");
     expect(options?.redirect).toBe("error");
     expect(new Headers(options?.headers).has("x-role")).toBe(false);
-    const html = renderToStaticMarkup(createElement(ComOrganizationProfile, { result }));
+    const html = renderComProfileHtml(result);
     expect(html).toContain(profile.name);
     expect(html).not.toContain("private fixture");
     expect(html).not.toContain("synthetic-verified-token");

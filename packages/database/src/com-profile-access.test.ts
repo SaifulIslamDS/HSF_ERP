@@ -20,7 +20,11 @@ function fixture() {
     validTo: date(500) as Date | null,
     revokedAt: null as Date | null,
     userRole: { validFrom: date(200), validTo: date(400) as Date | null },
-    scope: { ...active, unit: { ...active }, location: { ...active } },
+    scope: {
+      ...active,
+      unit: { ...active, code: "COM" },
+      location: { ...active, name: "Head Office" },
+    },
     role: { ...active, permissions: [{ permission: { code: permission } }] },
   };
 
@@ -30,6 +34,7 @@ function fixture() {
       id: "synthetic-user",
       organizationId: scope.organizationId,
       status: "ACTIVE",
+      displayName: "Approved Reader",
       organization: { ...active },
       comProfileGrants: [grant],
     },
@@ -37,10 +42,10 @@ function fixture() {
 
   const release = {
     state: "TEST_APPROVED",
-    unitId: scope.unitId,
-    locationId: scope.locationId,
-    activatedAt: date(1) as Date | null,
-    activatedById: "synthetic-approver" as string | null,
+    unit_id: scope.unitId,
+    location_id: scope.locationId,
+    activated_at: date(1) as Date | null,
+    activated_by_id: "synthetic-approver" as string | null,
   };
 
   const transaction = {
@@ -49,9 +54,9 @@ function fixture() {
         .fn<(query: Prisma.ExternalIdentityFindUniqueArgs) => Promise<typeof link | null>>()
         .mockResolvedValue(link),
     },
-    comProfileRelease: {
-      findUnique: vi.fn<() => Promise<typeof release | null>>().mockResolvedValue(release),
-    },
+    $queryRaw: vi
+      .fn<(query: TemplateStringsArray, ...params: unknown[]) => Promise<unknown[]>>()
+      .mockResolvedValue([release]),
     $executeRaw: vi
       .fn<(query: TemplateStringsArray, ...params: unknown[]) => Promise<number>>()
       .mockResolvedValue(1),
@@ -96,6 +101,9 @@ describe("COM profile Prisma mapping with a fake transaction client", () => {
       organizationId: scope.organizationId,
       organizationActive: true,
       status: "active",
+      displayName: "Approved Reader",
+      unitLabel: "COM",
+      locationLabel: "Head Office",
       assignments: [
         {
           ...scope,
@@ -167,29 +175,52 @@ describe("COM profile Prisma mapping with a fake transaction client", () => {
     expect(
       await store.inSnapshot((source) => source.findRelease({ ...scope, unitId: "elsewhere" })),
     ).toBeNull();
-    expect(transaction.comProfileRelease.findUnique).toHaveBeenCalledTimes(1);
-    expect(transaction.comProfileRelease.findUnique).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          environment_organizationId_route: {
-            environment: "ISOLATED_TEST",
-            organizationId: scope.organizationId,
-            route: "/api/v1/administration/organization-profile",
-          },
-        },
-      }),
-    );
-    transaction.comProfileRelease.findUnique.mockResolvedValue(null);
+    expect(transaction.$queryRaw).toHaveBeenCalledTimes(1);
+    const [select, ...parameters] = transaction.$queryRaw.mock.calls[0] ?? [];
+    expect(select?.join(" ")).toContain('FROM "com_profile_releases"');
+    expect(parameters).toEqual([
+      "ISOLATED_TEST",
+      scope.organizationId,
+      "/api/v1/administration/organization-profile",
+    ]);
+    transaction.$queryRaw.mockResolvedValue([]);
     expect(await store.inSnapshot((source) => source.findRelease(scope))).toBeNull();
+  });
+
+  it("accepts the hosted pilot release only when it is configured for that boundary", async () => {
+    const { transaction } = fixture();
+    const row = {
+      state: "PILOT_APPROVED",
+      unit_id: scope.unitId,
+      location_id: scope.locationId,
+      activated_at: date(1),
+      activated_by_id: "synthetic-approver",
+    };
+    transaction.$queryRaw.mockImplementation((query: TemplateStringsArray) =>
+      Promise.resolve(
+        query.join(" ").includes("hsf_com_environment_matches") ? [{ ok: true }] : [row],
+      ),
+    );
+    const hosted = createComProfileStore(
+      { $transaction: (work: (client: unknown) => Promise<unknown>) => work(transaction) } as never,
+      scope,
+      "pilot",
+      { environment: "STAGING", state: "PILOT_APPROVED" },
+    );
+    expect(await hosted.inSnapshot((source) => source.findRelease(scope))).toBe("pilot-approved");
+    const release = transaction.$queryRaw.mock.calls.find(([query]) =>
+      query.join(" ").includes('FROM "com_profile_releases"'),
+    );
+    expect(release?.[1]).toBe("STAGING");
   });
 
   it.each([
     { state: "DISABLED" },
-    { unitId: "wrong-unit" },
-    { locationId: "wrong-location" },
-    { activatedAt: null },
-    { activatedAt: new Date("2100-01-01Z") },
-    { activatedById: null },
+    { unit_id: "wrong-unit" },
+    { location_id: "wrong-location" },
+    { activated_at: null },
+    { activated_at: new Date("2100-01-01Z") },
+    { activated_by_id: null },
   ])("denies an incomplete or inconsistent release (%o)", async (patch) => {
     const { store, release } = fixture();
     Object.assign(release, patch);

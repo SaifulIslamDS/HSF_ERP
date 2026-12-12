@@ -4,6 +4,75 @@
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
 **Last updated:** 12 December 2026
 
+## Hosted read-only pilot wiring — 12 December 2026
+
+The accepted R5 handlers are now reachable from the ordinary applications
+behind one explicit server-side switch. Nothing is deployed, migrated or
+enabled, and no hosted configuration was changed.
+
+- **Activation switch.** `HSF_ERP_INSTITUTIONAL_AUTH=enabled` plus the complete
+  validated contract registers the pilot. Absent, blank or malformed values
+  leave `/auth/com/*` unregistered (404) and the API health-only.
+- **Web.** `apps/web/src/lib/hosted-com.server.ts` composes the accepted
+  Google admission, PKCE/MFA, environment-bound session proofs and durable
+  logout over PostgreSQL. `apps/web/src/app/auth/com/[...action]/route.ts`
+  serves start, callback, MFA, activity and logout; `/auth/com/profile` is the
+  single released read route. `/dashboard` redirects there in pilot mode.
+- **API.** `apps/api/src/hosted/module.ts` registers the accepted COM profile
+  and session surface with the Prisma store, the pilot release binding and the
+  R5 verifier. `src/main.ts` and the Netlify Server entry keep the health-only
+  application when the switch is off; the Server entry falls back to health
+  if the pilot bundle cannot be resolved.
+- **Release binding.** `createComProfileStore` now takes the release
+  environment and state. The synthetic acceptance keeps
+  `ISOLATED_TEST/TEST_APPROVED`; the pilot uses the approved environment with
+  the new `PILOT_APPROVED` state. Anything else denies.
+- **Profile fields.** The read returns the verified reader's own display name,
+  unit code and location name instead of a synthetic label. Missing grants for
+  those columns fail closed.
+- **Origins.** `comOrigin` accepts exact institutional HTTPS origins; the
+  disposable composition keeps its reserved `.invalid` isolation.
+- **Preview PIN.** `apps/web/src/proxy.ts` releases only `/sign-in`,
+  `/dashboard` and `/auth/com/*` from the temporary preview PIN, and only while
+  the institutional configuration validates. Every other route keeps the PIN.
+
+Local probes of the production build:
+
+- Pilot off, gate off: `/auth/com/*` 404, `/dashboard` → `/sign-in`,
+  `/finance/workbench` 404.
+- Pilot on, database URL absent: `/sign-in` 200, `/dashboard` →
+  `/auth/com/profile`, and `/auth/com/profile` and `/auth/com/start` return
+  503 with `private, no-store`; `/finance/workbench` stays behind the PIN.
+- `GET /api/v1/health` on the Netlify entry still returns 200 and the pilot
+  routes 404 when the switch is absent.
+
+Proposed, unapplied: [hosted release delta](codex/COM-PILOT-RELEASE-MIGRATION-PROPOSAL.md)
+and the [owner activation checklist](codex/PILOT-ACTIVATION-CHECKLIST.md).
+Enrollment and backend-access decisions are recorded in
+[PILOT-ENROLLMENT-AND-API-ACCESS-DECISION](codex/PILOT-ENROLLMENT-AND-API-ACCESS-DECISION.md).
+Hosted migration, Google enrollment, deployment and real-user access remain
+unauthorized.
+
+### Disposable PostgreSQL pilot acceptance — 12 December 2026
+
+One fresh loopback PostgreSQL 17.12 cluster applied the accepted baseline, the
+four SHA-256 pinned R5 deltas and the two proposed pilot-release scripts, then
+drove the compiled hosted NestJS module through the real restricted logins:
+**36 PASS / 0 FAIL** (`scripts/integration/run-pilot-hosted-acceptance.mjs`).
+Evidence covers the catalog enum and release check, API/web privilege splits
+(no audit read, no grant/release table read for web, split flow/issuance
+functions, revoked legacy and hook functions), roster read for both runtimes,
+`DISABLED` denial with a committed audit row, `PILOT_APPROVED` success returning
+the reader's own name/unit/location, non-roster Gmail, non-Google provider,
+roster drift, missing proof, foreign-environment proof, suspended account,
+revoked session, unlinked subject, and re-disablement without a redeploy.
+
+`node scripts/verify-api-package.mjs` proves the Netlify backend package:
+**6 PASS / 0 FAIL** — every compiled pilot artifact inside `includedFiles`, the
+whole relative import graph covered, all 12 bare imports declared with
+resolvable ESM entries, and Prisma/pg/workspace packages installed for their
+owners. The cluster and temporary storage were removed.
+
 ## Independent-review corrections — 12 December 2026
 
 The initial independent review identified seven findings. The changes below

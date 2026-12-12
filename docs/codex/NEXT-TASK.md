@@ -1,6 +1,25 @@
-# Next task — proposed G1-I4H hosted integration and December sequence
+# Next task — hosted read-only pilot activation
 
-**Status** R5 is accepted within the disposable scope. P1-R security remediation
+**Status** The accepted R5 source is now reachable from the ordinary web and
+API compositions behind the single `HSF_ERP_INSTITUTIONAL_AUTH` server switch,
+with the pilot release binding and the PostgreSQL store wired locally. Nothing
+is deployed, migrated or enabled: the five R5 SQL scripts plus the proposed
+[release delta](COM-PILOT-RELEASE-MIGRATION-PROPOSAL.md) remain unapplied, and
+hosted configuration requires the owner actions in the
+[activation checklist](PILOT-ACTIVATION-CHECKLIST.md).
+
+Local validation for this wiring: workspace lint, typecheck and tests pass,
+`@hsf/auth` 91 tests, `@hsf/database` 82, `@hsf/api` 97, `@hsf/web` 69, and the
+production build succeeds. Hosted acceptance is not evidence.
+
+## Next authorized step
+
+Follow `PILOT-ACTIVATION-CHECKLIST.md` in order. Stop before any hosted
+migration, deploy or release enablement without explicit authorization.
+
+## Historical record
+
+R5 is accepted within the disposable scope. P1-R security remediation
 and minimum grant administration are implemented and passed a fresh disposable
 PostgreSQL 17.12 acceptance run (70 PASS / 0 FAIL) on the restricted database
 logins. The 3 December 2026 COM technical pilot target was missed. G1-I4C-F is

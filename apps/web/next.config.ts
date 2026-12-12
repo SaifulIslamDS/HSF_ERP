@@ -8,6 +8,8 @@ const localSyntheticDemo =
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // The institutional pilot reads PostgreSQL from the server runtime only.
+  serverExternalPackages: ["@prisma/client", "@prisma/adapter-pg", "pg"],
   ...(localSyntheticDemo ? { distDir: ".next-demo" } : {}),
 };
 

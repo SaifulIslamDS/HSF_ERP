@@ -52,11 +52,16 @@ test("ordinary API build contains no demo credential or fixture machinery", () =
   }
 });
 
-test("the Netlify health entry includes only health artifacts", () => {
+test("the Netlify entry keeps health and gates the pilot behind its validated switch", () => {
   const config = readFileSync(join(root, "apps/api/netlify.toml"), "utf8");
   assert.match(config, /includedFiles\s*=\s*\[/);
-  assert.doesNotMatch(config, /demo|pilot/);
+  assert.doesNotMatch(config, /demo/i);
   const entry = readFileSync(join(root, "apps/api/netlify/server/index.mjs"), "utf8");
   assert.match(entry, /health\.module\.js/);
-  assert.doesNotMatch(entry, /demo|pilot/);
+  // The institutional pilot is composed only after its server contract validates;
+  // an unresolved pilot bundle falls back to the accepted health-only server.
+  assert.match(entry, /dist\/hosted\/module\.js/);
+  assert.match(entry, /createHostedComModule/);
+  assert.match(entry, /catch/);
+  assert.doesNotMatch(entry, /demo/i);
 });

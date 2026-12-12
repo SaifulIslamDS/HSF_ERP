@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
+import { isInstitutionalSignInConfigured } from "./lib/institutional-sign-in";
 import {
   PREVIEW_ACCESS_COOKIE,
   PREVIEW_NO_STORE,
@@ -7,9 +8,19 @@ import {
   isPreviewSessionValid,
   safeReturnTo,
   createPublicUrl,
-} from "@/lib/preview-access";
+} from "./lib/preview-access";
 
 const ACCESS_API_PATHS = new Set(["/api/access/verify", "/api/access/logout"]);
+
+/**
+ * The institutional pilot authenticates with Google and mandatory MFA, so its
+ * own routes do not sit behind the temporary preview PIN. The PIN keeps
+ * covering every other route. When the pilot is not configured these paths fall
+ * through to the gate and remain unavailable.
+ */
+function isPilotPath(pathname: string): boolean {
+  return pathname === "/sign-in" || pathname === "/dashboard" || pathname.startsWith("/auth/com/");
+}
 
 function isPublicAsset(pathname: string): boolean {
   return (
@@ -47,6 +58,10 @@ export function proxy(request: NextRequest) {
 
   if (!isPreviewGateEnabled()) {
     return NextResponse.next();
+  }
+
+  if (isPilotPath(pathname) && isInstitutionalSignInConfigured()) {
+    return withoutStorage(NextResponse.next());
   }
 
   const token = request.cookies.get(PREVIEW_ACCESS_COOKIE)?.value;

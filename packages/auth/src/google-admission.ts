@@ -77,6 +77,27 @@ export function localComOrigin(value: string): string {
   return url.origin;
 }
 
+/**
+ * Exact HTTPS origin for an approved hosted boundary.
+ *
+ * Accepts the institutional origins while keeping the same canonical, single
+ * service rule the test composition applies: HTTPS, no credentials, no port,
+ * no path, query or fragment.
+ */
+export function comOrigin(value: string): string {
+  const url = new URL(value);
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.port !== "" ||
+    (value !== url.origin && value !== url.origin + "/")
+  ) {
+    throw new Error("COM requires an explicit HTTPS origin");
+  }
+  return url.origin;
+}
+
 // Only a privileged Supabase hook invocation may supply this event.
 export function admitsGoogleEnrollment(event: unknown, approved: ReadonlySet<string>) {
   const payload = record(event);

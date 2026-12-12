@@ -7,6 +7,24 @@ interface ComScope {
   readonly locationId: string;
 }
 
+/**
+ * Which row of `com_profile_releases` may authorize this boundary.
+ *
+ * The isolated synthetic acceptance run keeps the accepted
+ * `ISOLATED_TEST/TEST_APPROVED` pair. A hosted read-only pilot binds its own
+ * environment and the separately approved pilot state. Anything else resolves
+ * to no release and the guard fails closed.
+ */
+export interface ComProfileReleaseBinding {
+  readonly environment: "ISOLATED_TEST" | "STAGING" | "PRODUCTION";
+  readonly state: "TEST_APPROVED" | "PILOT_APPROVED";
+}
+
+const isolatedTestRelease: ComProfileReleaseBinding = {
+  environment: "ISOLATED_TEST",
+  state: "TEST_APPROVED",
+};
+
 const route = "/api/v1/administration/organization-profile";
 const auditDecisions = { allow: "ALLOW", deny: "DENY" } as const;
 const auditReasons = {
@@ -34,6 +52,7 @@ export function createComProfileStore(
   database: Pick<PrismaClient, "$transaction">,
   scope: ComScope,
   environment?: string,
+  release: ComProfileReleaseBinding = isolatedTestRelease,
 ) {
   return {
     ...(environment ? { environment } : {}),
@@ -49,7 +68,7 @@ export function createComProfileStore(
             `;
             if (binding?.ok !== true) throw new Error("COM database environment unavailable");
           }
-          return work(createSnapshot(transaction, scope, environment));
+          return work(createSnapshot(transaction, scope, environment, release));
         },
         { isolationLevel: "RepeatableRead", maxWait: 500, timeout: 2000 },
       );
@@ -61,6 +80,7 @@ function createSnapshot(
   transaction: Prisma.TransactionClient,
   scope: ComScope,
   environment?: string,
+  release: ComProfileReleaseBinding = isolatedTestRelease,
 ) {
   return {
     sessions: createErpSessionRegistry(transaction, environment),
@@ -74,6 +94,7 @@ function createSnapshot(
               id: true,
               organizationId: true,
               status: true,
+              displayName: true,
               organization: { select: { status: true } },
               comProfileGrants: {
                 where: {
@@ -93,8 +114,8 @@ function createSnapshot(
                   scope: {
                     select: {
                       status: true,
-                      unit: { select: { status: true } },
-                      location: { select: { status: true } },
+                      unit: { select: { status: true, code: true } },
+                      location: { select: { status: true, name: true } },
                     },
                   },
                   role: {
@@ -112,17 +133,21 @@ function createSnapshot(
       if (link === null) return null;
 
       const user = link.user;
-      const status =
+      const status: "active" | "inactive" | "suspended" =
         user.status === "SUSPENDED"
           ? "suspended"
           : user.status === "ACTIVE" && link.revokedAt === null
             ? "active"
             : "inactive";
+      const boundScope = user.comProfileGrants[0]?.scope;
       return {
         id: user.id,
         organizationId: user.organizationId,
         status,
         organizationActive: user.organization.status === "ACTIVE",
+        displayName: user.displayName,
+        unitLabel: boundScope?.unit.code,
+        locationLabel: boundScope?.location.name,
         assignments: user.comProfileGrants.map((grant) => {
           const ends = [grant.validTo, grant.userRole.validTo]
             .filter((end) => end !== null)
@@ -146,7 +171,9 @@ function createSnapshot(
       };
     },
 
-    async findRelease(requestedScope: ComScope): Promise<"test-approved" | null> {
+    async findRelease(
+      requestedScope: ComScope,
+    ): Promise<"test-approved" | "pilot-approved" | null> {
       if (
         requestedScope.organizationId !== scope.organizationId ||
         requestedScope.unitId !== scope.unitId ||
@@ -154,30 +181,37 @@ function createSnapshot(
       ) {
         return null;
       }
-      const release = await transaction.comProfileRelease.findUnique({
-        where: {
-          environment_organizationId_route: {
-            environment: "ISOLATED_TEST",
-            organizationId: scope.organizationId,
-            route,
-          },
-        },
-        select: {
-          state: true,
-          unitId: true,
-          locationId: true,
-          activatedAt: true,
-          activatedById: true,
-        },
-      });
-      return release?.state === "TEST_APPROVED" &&
-        release.unitId === scope.unitId &&
-        release.locationId === scope.locationId &&
-        release.activatedAt !== null &&
-        release.activatedAt.getTime() <= Date.now() &&
-        release.activatedById !== null
-        ? "test-approved"
-        : null;
+      // Raw SQL keeps the release lookup bound to the configured environment
+      // without regenerating Prisma for a state that is only applied on the
+      // separately approved hosted delta.
+      const [row] = await transaction.$queryRaw<
+        {
+          state: string;
+          unit_id: string;
+          location_id: string;
+          activated_at: Date | null;
+          activated_by_id: string | null;
+        }[]
+      >`
+        SELECT state::text AS state, unit_id, location_id, activated_at, activated_by_id
+        FROM "com_profile_releases"
+        WHERE environment = ${release.environment}::"ComProfileEnvironment"
+          AND organization_id = ${scope.organizationId}::uuid
+          AND route = ${route}
+        LIMIT 1
+      `;
+      if (
+        !row ||
+        row.state !== release.state ||
+        row.unit_id !== scope.unitId ||
+        row.location_id !== scope.locationId ||
+        row.activated_at === null ||
+        row.activated_at.getTime() > Date.now() ||
+        row.activated_by_id === null
+      ) {
+        return null;
+      }
+      return release.state === "PILOT_APPROVED" ? "pilot-approved" : "test-approved";
     },
 
     async record(event: AuditRecord) {

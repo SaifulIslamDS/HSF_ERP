@@ -1,11 +1,16 @@
 import { redirect } from "next/navigation";
 import { ErpShell } from "@/components/erp-shell";
+import { hostedProfilePath, isHostedComEnabled } from "@/lib/hosted-com.server";
 import { loadShellNavigation } from "@/lib/navigation.server";
 import { navigationHrefs } from "@/lib/operational-nav";
 
 export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
+  // The institutional read-only pilot releases exactly one module. Its read
+  // route performs the full environment, session, grant and release checks.
+  if (isHostedComEnabled()) redirect(hostedProfilePath);
+
   const navigation = await loadShellNavigation();
 
   if (!navigation.demo) redirect("/sign-in");
