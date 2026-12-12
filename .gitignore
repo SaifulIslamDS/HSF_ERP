@@ -4,6 +4,7 @@ node_modules/
 
 # Builds
 .next/
+.next-demo/
 dist/
 coverage/
 .turbo/
@@ -26,6 +27,8 @@ packages/database/src/generated/
 data/
 uploads/
 private/
+.local-demo/
+.commandcode/
 *.csv
 *.xlsx
 *.xlsm

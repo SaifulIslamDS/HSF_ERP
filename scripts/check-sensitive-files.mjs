@@ -2,7 +2,15 @@ import { readdirSync, statSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 
 const root = process.cwd();
-const ignoredDirectories = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo"]);
+const ignoredDirectories = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  "coverage",
+  ".turbo",
+  ".local-demo",
+]);
 const prohibitedExtensions = new Set([
   ".csv",
   ".xlsx",

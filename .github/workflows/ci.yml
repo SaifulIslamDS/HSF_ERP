@@ -66,6 +66,12 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Verify production artifacts exclude synthetic demo entry points
+        run: pnpm test:artifacts
+
+      - name: Verify Netlify API health configuration
+        run: pnpm test:netlify-api
+
       - name: Verify compiled COM persistence API
         run: node --test scripts/com-profile-persistence-built.test.mjs
 
