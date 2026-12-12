@@ -66,15 +66,20 @@ model User {
   createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  organization          Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  roles                 UserRole[]
-  projectAccess         UserProjectAccess[]
-  locationAccess        UserLocationAccess[]
-  auditEvents           AuditEvent[]
-  externalIdentities    ExternalIdentity[]
-  comProfileGrants      ComProfileGrant[]    @relation("ComProfileGrantee")
-  comProfileRevocations ComProfileGrant[]    @relation("ComProfileGrantRevoker")
-  comProfileReleases    ComProfileRelease[]
+  organization               Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  roles                      UserRole[]
+  projectAccess              UserProjectAccess[]
+  locationAccess             UserLocationAccess[]
+  auditEvents                AuditEvent[]
+  externalIdentities         ExternalIdentity[]
+  comProfileGrants           ComProfileGrant[]    @relation("ComProfileGrantee")
+  comProfileRevocations      ComProfileGrant[]    @relation("ComProfileGrantRevoker")
+  comProfileReleases         ComProfileRelease[]
+  scopedAreaGrants           ScopedAreaGrant[]    @relation("ScopedAreaGrantee")
+  scopedAreaGrantRequests    ScopedAreaGrant[]    @relation("ScopedAreaGrantRequester")
+  scopedAreaGrantApprovals   ScopedAreaGrant[]    @relation("ScopedAreaGrantApprover")
+  scopedAreaGrantRevocations ScopedAreaGrant[]    @relation("ScopedAreaGrantRevoker")
+  scopedAreaReleases         ScopedAreaRelease[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, email])
@@ -97,6 +102,7 @@ model Role {
   users            UserRole[]
   permissions      RolePermission[]
   comProfileGrants ComProfileGrant[]
+  scopedAreaGrants ScopedAreaGrant[]
 
   @@unique([organizationId, id])
   @@unique([organizationId, code])
@@ -125,6 +131,7 @@ model UserRole {
   user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   role             Role              @relation(fields: [roleId], references: [id], onDelete: Cascade)
   comProfileGrants ComProfileGrant[]
+  scopedAreaGrants ScopedAreaGrant[]
 
   @@id([userId, roleId])
   @@map("user_roles")
@@ -360,10 +367,12 @@ model OperationalUnitLocation {
   locationId     String       @map("location_id") @db.Uuid
   status         RecordStatus @default(INACTIVE)
 
-  unit     OperationalUnit     @relation(fields: [organizationId, unitId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
-  location Location            @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
-  grants   ComProfileGrant[]
-  releases ComProfileRelease[]
+  unit           OperationalUnit     @relation(fields: [organizationId, unitId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  location       Location            @relation(fields: [organizationId, locationId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  grants         ComProfileGrant[]
+  releases       ComProfileRelease[]
+  scopedGrants   ScopedAreaGrant[]
+  scopedReleases ScopedAreaRelease[]
 
   @@id([organizationId, unitId, locationId])
   @@index([organizationId, locationId])
@@ -471,4 +480,81 @@ model ComSessionCompletion {
   session ErpSession @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("com_session_completions")
+}
+
+enum ScopedGrantStatus {
+  PENDING
+  ACTIVE
+  REVOKED
+}
+
+model ScopedAreaGrant {
+  id             String            @id @db.Uuid
+  organizationId String            @map("organization_id") @db.Uuid
+  userId         String            @map("user_id") @db.Uuid
+  roleId         String            @map("role_id") @db.Uuid
+  projectId      String?           @map("project_id") @db.Uuid
+  unitId         String            @map("unit_id") @db.Uuid
+  locationId     String            @map("location_id") @db.Uuid
+  permissionId   String            @map("permission_id") @db.Uuid
+  status         ScopedGrantStatus @default(PENDING)
+  requestedById  String            @map("requested_by_id") @db.Uuid
+  approvedById   String?           @map("approved_by_id") @db.Uuid
+  approvedAt     DateTime?         @map("approved_at") @db.Timestamptz(6)
+  validFrom      DateTime          @default(now()) @map("valid_from") @db.Timestamptz(6)
+  validTo        DateTime?         @map("valid_to") @db.Timestamptz(6)
+  revokedAt      DateTime?         @map("revoked_at") @db.Timestamptz(6)
+  revokedById    String?           @map("revoked_by_id") @db.Uuid
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user        User                    @relation("ScopedAreaGrantee", fields: [organizationId, userId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  role        Role                    @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  userRole    UserRole                @relation(fields: [userId, roleId], references: [userId, roleId], onDelete: Restrict, onUpdate: Restrict)
+  scope       OperationalUnitLocation @relation(fields: [organizationId, unitId, locationId], references: [organizationId, unitId, locationId], onDelete: Restrict, onUpdate: Restrict)
+  requestedBy User                    @relation("ScopedAreaGrantRequester", fields: [organizationId, requestedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  approvedBy  User?                   @relation("ScopedAreaGrantApprover", fields: [organizationId, approvedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  revokedBy   User?                   @relation("ScopedAreaGrantRevoker", fields: [organizationId, revokedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([organizationId, userId, roleId, projectId, unitId, locationId, permissionId], map: "scoped_area_grants_scope_key")
+  @@index([organizationId, userId, status], map: "scoped_area_grants_active_idx")
+  @@map("scoped_area_grants")
+}
+
+model ScopedAreaRelease {
+  environment    String    @db.VarChar(24)
+  organizationId String    @map("organization_id") @db.Uuid
+  route          String    @db.VarChar(128)
+  unitId         String    @map("unit_id") @db.Uuid
+  locationId     String    @map("location_id") @db.Uuid
+  state          String    @default("DISABLED") @db.VarChar(16)
+  activatedAt    DateTime? @map("activated_at") @db.Timestamptz(6)
+  activatedById  String?   @map("activated_by_id") @db.Uuid
+
+  scope       OperationalUnitLocation @relation(fields: [organizationId, unitId, locationId], references: [organizationId, unitId, locationId], onDelete: Restrict, onUpdate: Restrict)
+  activatedBy User?                   @relation(fields: [organizationId, activatedById], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([environment, organizationId, route])
+  @@index([organizationId, unitId, locationId])
+  @@map("scoped_area_releases")
+}
+
+model ScopedAreaAudit {
+  id             String   @id @db.Uuid
+  timestamp      DateTime @db.Timestamptz(6)
+  action         String   @db.VarChar(64)
+  decision       String   @db.VarChar(8)
+  reason         String   @db.VarChar(32)
+  outcome        String   @db.VarChar(16)
+  correlationId  String   @map("correlation_id") @db.Uuid
+  actorId        String?  @map("actor_id") @db.Uuid
+  organizationId String?  @map("organization_id") @db.Uuid
+  targetUserId   String?  @map("target_user_id") @db.Uuid
+  projectId      String?  @map("project_id") @db.Uuid
+  unitId         String?  @map("unit_id") @db.Uuid
+  locationId     String?  @map("location_id") @db.Uuid
+
+  @@index([timestamp], map: "scoped_area_audits_timestamp_idx")
+  @@index([organizationId, timestamp], map: "scoped_area_audits_org_time_idx")
+  @@index([correlationId], map: "scoped_area_audits_correlation_idx")
+  @@map("scoped_area_audits")
 }
