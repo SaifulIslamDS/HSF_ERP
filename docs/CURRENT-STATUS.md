@@ -36,6 +36,26 @@ any commit:
 The synthetic database was upgraded in place from `finance-demo-1` to
 `finance-demo-2` after a `pg_dump`; all records and balances were preserved.
 
+### Final closure — 12 December 2026
+
+The remaining three review findings were closed at the database boundary:
+
+- **Authorization freshness.** `hsf_fin_recheck` re-locks the account and
+  durable session and re-validates the signed proof after the requisition,
+  advance and expense locks, before the idempotency claim and mutation. The
+  P1-R release read now share-locks the release row so a concurrent withdrawal
+  serializes against authorization.
+- **Exact scope.** A requisition scope trigger enforces the active
+  unit/location mapping and the location project. Authorized project is
+  compared on every mutation and on requisition, detail, history, journal,
+  list, cashbook and dashboard reads.
+- **Idempotency.** Replay validation no longer inserts, so completed states
+  cannot manufacture a replay with an unrelated key. Every replay validates
+  actor, scope, operation, target and a canonical JSON payload digest.
+
+The demonstration database was upgraded in place from `finance-demo-2` to
+`finance-demo-3` after a second `pg_dump`; records and balances were preserved.
+
 ## Completed
 
 ### Discovery, product, and operating design

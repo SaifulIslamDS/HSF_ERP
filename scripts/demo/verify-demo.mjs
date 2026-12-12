@@ -197,18 +197,24 @@ async function main() {
       .status === 403,
     "requester cannot post the voucher",
   );
+  const postKey = key("post");
   check(
-    (await post("poster", "a2phc", `/requisitions/${id}/post`, { idempotencyKey: key("post") }))
+    (await post("poster", "a2phc", `/requisitions/${id}/post`, { idempotencyKey: postKey }))
       .status === 200,
     "poster posts the voucher",
   );
   check(
+    (await post("poster", "a2phc", `/requisitions/${id}/post`, { idempotencyKey: postKey }))
+      .status === 200,
+    "an identical post replay is idempotent",
+  );
+  check(
     (
       await post("poster", "a2phc", `/requisitions/${id}/post`, {
-        idempotencyKey: key("post-again"),
+        idempotencyKey: key("post-other"),
       })
-    ).status === 200,
-    "a duplicate post request is idempotent",
+    ).status === 403,
+    "an unrelated new key cannot replay the completed posting",
   );
 
   const dashboard = await call("finance", "a2phc", "/dashboard");

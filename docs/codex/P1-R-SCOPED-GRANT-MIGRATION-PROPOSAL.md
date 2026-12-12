@@ -313,7 +313,8 @@ BEGIN
      AND EXISTS (
        SELECT 1 FROM public.locations l
         WHERE (l.organization_id, l.id) = (r.organization_id, r.location_id)
-          AND l.status = 'ACTIVE');
+          AND l.status = 'ACTIVE')
+   FOR SHARE OF r;
   IF v_unit IS NULL THEN
     INSERT INTO public.scoped_area_audits
       (id,"timestamp",action,decision,reason,outcome,correlation_id,actor_id,organization_id)
@@ -465,7 +466,8 @@ BEGIN
      AND EXISTS (
        SELECT 1 FROM public.locations l
         WHERE (l.organization_id, l.id) = (r.organization_id, r.location_id)
-          AND l.status = 'ACTIVE');
+          AND l.status = 'ACTIVE')
+   FOR SHARE OF r;
   IF v_unit IS NULL THEN
     RETURN QUERY SELECT v_user, v_org, NULL::uuid, NULL::uuid, NULL::uuid, 'RELEASE_DISABLED';
     RETURN;

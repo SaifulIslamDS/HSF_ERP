@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Provision or verify the dedicated local synthetic finance demonstration
  * database. Synthetic data only; loopback only; no production credentials.
  *
@@ -62,7 +62,7 @@ const apiUser = identifier("HSF_DEMO_API_USER");
 const apiPassword = password("HSF_DEMO_API_PASSWORD");
 const webUser = identifier("HSF_DEMO_WEB_USER");
 const webPassword = password("HSF_DEMO_WEB_PASSWORD");
-const schemaVersion = "finance-demo-2";
+const schemaVersion = "finance-demo-3";
 
 const REVIEWED = {
   "docs/codex/COM-PROFILE-MIGRATION-PROPOSAL.md":
@@ -72,11 +72,11 @@ const REVIEWED = {
   "docs/codex/COM-ENVIRONMENT-AND-FLOW-MIGRATION-PROPOSAL.md":
     "bcd5bee21e24cdbcb070044855b604b46e73fbbc5b153c686da8a698f1e74342",
   "docs/codex/P1-R-SCOPED-GRANT-MIGRATION-PROPOSAL.md":
-    "7e7a231cd67352b45f329fa3b629eac47b4394fb14504549868664f81234dce6",
+    "048b8c42ba478f18b4a9fe099dd324323e9f74b1832ca9e4e8f007f1a34176af",
   "docs/codex/FINANCE-MVP-MIGRATION-PROPOSAL.md":
-    "3f7340d2f8063cc0675a807f04462840e776afe4ce3bc47dc2ee0dd2fda8e4cb",
+    "27cde31892e4725ba84c38a899ee1142affef072511c1b48f2f82d326f9dd873",
   "docs/codex/FINANCE-DEMO-READ-PROPOSAL.md":
-    "d38b7f8606180b5a6bdd2d8a0c589c85a379271d2840ba3632d283572dc237f1",
+    "863940293520bc304e0700eba16abb1d1e563504d2c6668599f1c58f2e17928d",
 };
 
 function sqlFence(relative) {
@@ -261,7 +261,7 @@ async function main() {
         console.log("applying accepted baseline and reviewed deltas");
         await db.query(baselineSql());
         for (const file of Object.keys(REVIEWED)) await db.query(reviewedSql(file));
-      } else if (version === "finance-demo-1") {
+      } else if (version === "finance-demo-1" || version === "finance-demo-2") {
         // Reviewed, non-destructive upgrade: the corrected finance script is
         // idempotent and preserves every existing synthetic record.
         console.log("applying reviewed finance correction delta (records preserved)");

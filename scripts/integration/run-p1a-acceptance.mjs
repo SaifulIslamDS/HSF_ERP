@@ -1,4 +1,4 @@
-/**
+﻿/**
  * P1-R acceptance runner: scoped grants + release + audit on disposable PostgreSQL.
  *
  * Local demonstration only. Provisions a fresh loopback PostgreSQL 17.12 cluster,
@@ -102,7 +102,7 @@ const REVIEWED = {
   "docs/codex/COM-ENVIRONMENT-AND-FLOW-MIGRATION-PROPOSAL.md":
     "bcd5bee21e24cdbcb070044855b604b46e73fbbc5b153c686da8a698f1e74342",
   "docs/codex/P1-R-SCOPED-GRANT-MIGRATION-PROPOSAL.md":
-    "7e7a231cd67352b45f329fa3b629eac47b4394fb14504549868664f81234dce6",
+    "048b8c42ba478f18b4a9fe099dd324323e9f74b1832ca9e4e8f007f1a34176af",
 };
 
 function fences(relative) {

@@ -68,6 +68,7 @@ BEGIN
        WHERE e.requisition_id = r.id AND l.account_code = 'EXPENSE-5000'
     ) ex ON true
     WHERE r.organization_id = p_org AND r.unit_id = p_unit AND r.location_id = p_location
+      AND r.project_id IS NOT DISTINCT FROM ctx.project_id
     ORDER BY r.created_at DESC;
 END;
 $fn$;
@@ -99,6 +100,8 @@ BEGIN
     p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
     req.organization_id,req.unit_id,req.location_id);
   IF ctx.reason IS DISTINCT FROM 'AUTHORIZED' THEN RETURN; END IF;
+  IF ctx.organization_id IS DISTINCT FROM req.organization_id
+     OR ctx.project_id IS DISTINCT FROM req.project_id THEN RETURN; END IF;
   RETURN QUERY
     SELECT base.id, base.reference, base.purpose, base.amount, base.status::text,
       base.organization_id, base.project_id, base.unit_id, base.location_id,
@@ -148,6 +151,8 @@ BEGIN
     p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
     req.organization_id,req.unit_id,req.location_id);
   IF ctx.reason IS DISTINCT FROM 'AUTHORIZED' THEN RETURN; END IF;
+  IF ctx.organization_id IS DISTINCT FROM req.organization_id
+     OR ctx.project_id IS DISTINCT FROM req.project_id THEN RETURN; END IF;
   RETURN QUERY
     SELECT a.action, a.decision, a.reason, COALESCE(u.display_name, 'System'), a."timestamp"
       FROM public.fin_audits a
@@ -173,6 +178,8 @@ BEGIN
     p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
     req.organization_id,req.unit_id,req.location_id);
   IF ctx.reason IS DISTINCT FROM 'AUTHORIZED' THEN RETURN; END IF;
+  IF ctx.organization_id IS DISTINCT FROM req.organization_id
+     OR ctx.project_id IS DISTINCT FROM req.project_id THEN RETURN; END IF;
   RETURN QUERY
     SELECT e.id, e.kind, e.memo, e.posted_at, l.account_code, l.debit, l.credit
       FROM public.fin_journal_entries e
@@ -271,6 +278,7 @@ BEGIN
       JOIN public.fin_requisitions r ON r.id = e.requisition_id
      WHERE l.account_code = 'CASH-1000'
        AND r.organization_id = p_org AND r.unit_id = p_unit AND r.location_id = p_location
+       AND r.project_id IS NOT DISTINCT FROM ctx.project_id
      ORDER BY e.posted_at, l.id;
 END;
 $fn$;

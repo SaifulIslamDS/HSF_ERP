@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Finance MVP acceptance: synthetic financial engine on disposable PostgreSQL.
  *
  * Applies the accepted baseline, the four P1-R deltas and the finance delta,
@@ -68,6 +68,21 @@ const no = (t) => {
   console.log("FAIL " + t);
 };
 const review = (c, t) => (c ? ok(t) : no(t));
+// Synchronization primitive: waits until a real backend is blocked on a lock,
+// rather than assuming a fixed delay proves contention.
+const waitForBlockedBackend = async (observer, timeoutMs = 8000) => {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const result = await observer.query(
+      `SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = $1 AND usename <> current_user AND wait_event_type = 'Lock'`,
+      [database],
+    );
+    if (result.rows[0].n > 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+};
 const freePort = () =>
   new Promise((done, fail) => {
     const probe = createServer();
@@ -86,11 +101,11 @@ const REVIEWED = {
   "docs/codex/COM-ENVIRONMENT-AND-FLOW-MIGRATION-PROPOSAL.md":
     "bcd5bee21e24cdbcb070044855b604b46e73fbbc5b153c686da8a698f1e74342",
   "docs/codex/P1-R-SCOPED-GRANT-MIGRATION-PROPOSAL.md":
-    "7e7a231cd67352b45f329fa3b629eac47b4394fb14504549868664f81234dce6",
+    "048b8c42ba478f18b4a9fe099dd324323e9f74b1832ca9e4e8f007f1a34176af",
   "docs/codex/FINANCE-MVP-MIGRATION-PROPOSAL.md":
-    "3f7340d2f8063cc0675a807f04462840e776afe4ce3bc47dc2ee0dd2fda8e4cb",
+    "27cde31892e4725ba84c38a899ee1142affef072511c1b48f2f82d326f9dd873",
   "docs/codex/FINANCE-DEMO-READ-PROPOSAL.md":
-    "d38b7f8606180b5a6bdd2d8a0c589c85a379271d2840ba3632d283572dc237f1",
+    "863940293520bc304e0700eba16abb1d1e563504d2c6668599f1c58f2e17928d",
 };
 function reviewed(relative) {
   const text = readFileSync(join(root, relative), "utf8");
@@ -154,6 +169,8 @@ const people = {
   poster: id(27),
   outsider: id(28),
   dual: id(29),
+  cashier2: id(30),
+  poster2: id(31),
 };
 const subject = (n) => id(120 + n);
 const perms = {
@@ -386,6 +403,7 @@ GRANT EXECUTE ON FUNCTION hsf_fin_history(text,text,text,uuid,text,text,bigint,u
 GRANT EXECUTE ON FUNCTION hsf_fin_journal(text,text,text,uuid,text,text,bigint,uuid) TO ${apiRuntime};
 GRANT EXECUTE ON FUNCTION hsf_fin_capabilities(text,text,text,uuid,text,text,bigint,uuid,uuid,uuid) TO ${apiRuntime};
 GRANT EXECUTE ON FUNCTION hsf_fin_cashbook_movements(text,text,text,uuid,text,text,bigint,uuid,uuid,uuid) TO ${apiRuntime};
+GRANT EXECUTE ON FUNCTION hsf_fin_recheck(text,text,text,uuid,uuid,text,text,bigint) TO ${apiRuntime};
 `);
   const priv = await db.query(
     `SELECT has_table_privilege($1,'fin_requisitions','SELECT') AS t, has_function_privilege($1,'hsf_fin_create(text,uuid,text,text,uuid,text,text,bigint,text,uuid,uuid,uuid,uuid,text,text,numeric)','EXECUTE') AS f`,
@@ -435,11 +453,13 @@ INSERT INTO users (id,organization_id,email,display_name,status,updated_at) VALU
  ('${people.coordinator}','${org}','coord@fin.invalid','Coordinator','ACTIVE',now()),('${people.approver}','${org}','approver@fin.invalid','Approver','ACTIVE',now()),
  ('${people.cashier}','${org}','cashier@fin.invalid','Cashier','ACTIVE',now()),('${people.finance}','${org}','finance@fin.invalid','Finance','ACTIVE',now()),
   ('${people.poster}','${org}','poster@fin.invalid','Poster','ACTIVE',now()),('${people.outsider}','${org}','outsider@fin.invalid','Outsider','ACTIVE',now()),
-  ('${people.dual}','${org}','dual@fin.invalid','Dual Submitter','ACTIVE',now());
+  ('${people.dual}','${org}','dual@fin.invalid','Dual Submitter','ACTIVE',now()),
+  ('${people.cashier2}','${org}','cashier2@fin.invalid','Second Cashier','ACTIVE',now()),
+  ('${people.poster2}','${org}','poster2@fin.invalid','Second Poster','ACTIVE',now());
 INSERT INTO user_roles (user_id,role_id) VALUES
  ('${people.requester}','${roles.requester}'),('${people.coordinator}','${roles.coordinator}'),('${people.approver}','${roles.approver}'),
  ('${people.cashier}','${roles.cashier}'),('${people.finance}','${roles.finance}'),('${people.poster}','${roles.poster}'),('${people.outsider}','${roles.outsider}'),
- ('${people.dual}','${roles.dual}');
+ ('${people.dual}','${roles.dual}'),('${people.cashier2}','${roles.cashier}'),('${people.poster2}','${roles.poster}');
 `);
 
   const links = [
@@ -452,6 +472,8 @@ INSERT INTO user_roles (user_id,role_id) VALUES
     [people.poster, subject(7)],
     [people.outsider, subject(8)],
     [people.dual, subject(9)],
+    [people.cashier2, subject(10)],
+    [people.poster2, subject(11)],
   ];
   for (const [user, subj] of links) {
     await db.query(
@@ -479,6 +501,8 @@ INSERT INTO user_roles (user_id,role_id) VALUES
     [people.poster, roles.poster, [perms.post, perms.reverse, perms.read]],
     [people.outsider, roles.outsider, [perms.read]],
     [people.dual, roles.dual, [perms.expense, perms.verify, perms.read]],
+    [people.cashier2, roles.cashier, [perms.disburse, perms.read]],
+    [people.poster2, roles.poster, [perms.post, perms.reverse, perms.read]],
   ];
   for (const [user, role, list] of roleGrants) {
     for (const permission of list) {
@@ -548,6 +572,8 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     poster: { user: people.poster, subject: subject(7) },
     outsider: { user: people.outsider, subject: subject(8) },
     dual: { user: people.dual, subject: subject(9) },
+    cashier2: { user: people.cashier2, subject: subject(10) },
+    poster2: { user: people.poster2, subject: subject(11) },
   })) {
     sessions[key] = await mintSession(connect, e);
   }
@@ -630,6 +656,12 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
   });
   const engine = createFinanceEngine(prisma);
   const a2Scope = areas[2].scope;
+  const comScope = {
+    organizationId: org,
+    projectId: null,
+    unitId: units.com,
+    locationId: locations.com,
+  };
   const extraScope = {
     organizationId: org,
     projectId: projects.extra,
@@ -859,10 +891,19 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     "poster posts the voucher",
   );
   review(
-    (await post("poster", "/a2phc/requisitions/" + req + "/post", { idempotencyKey: "post-0001b" }))
+    (await post("poster", "/a2phc/requisitions/" + req + "/post", { idempotencyKey: "post-0001" }))
       .status === 200,
-    "duplicate post is idempotent (no second posting)",
+    "identical post replay with the same key is idempotent (no second posting)",
   );
+  review(
+    (await post("poster", "/a2phc/requisitions/" + req + "/post", { idempotencyKey: "post-other" }))
+      .status === 403,
+    "an unrelated new key cannot replay a completed posting (403)",
+  );
+  const replayAudit = await db.query(
+    `SELECT count(*)::int AS n FROM fin_audits WHERE action='finance.voucher.post' AND reason='INVALID_STATE' AND decision='DENY'`,
+  );
+  review(replayAudit.rows[0].n >= 1, "completed-state bypass attempt is denied and audited");
 
   const get = await call("requester", "/a2phc/requisitions/" + req);
   review(
@@ -933,8 +974,8 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     idempotencyKey: "verify-two",
   });
   const posts = await Promise.all([
-    post("poster", "/a2phc/requisitions/" + req2 + "/post", { idempotencyKey: "post-two-a" }),
-    post("poster", "/a2phc/requisitions/" + req2 + "/post", { idempotencyKey: "post-two-b" }),
+    post("poster", "/a2phc/requisitions/" + req2 + "/post", { idempotencyKey: "post-two-same" }),
+    post("poster", "/a2phc/requisitions/" + req2 + "/post", { idempotencyKey: "post-two-same" }),
   ]);
   const voucherCount = await db.query(
     `SELECT count(*)::int AS n FROM fin_vouchers WHERE requisition_id=$1`,
@@ -1316,10 +1357,14 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     raceReq,
     "submit",
   );
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const observer = connect(database, owner);
+  await observer.connect();
+  const contended = await waitForBlockedBackend(observer);
   await admin2.query("COMMIT");
   await admin2.end();
   const raceResult = await blocked;
+  await observer.end();
   const raceAfter = await db.query(`SELECT status::text AS s FROM fin_requisitions WHERE id=$1`, [
     raceReq,
   ]);
@@ -1329,8 +1374,8 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     [org, units.a2phc, locations.a2phc, people.admin],
   );
   review(
-    raceResult === false && raceAfter.rows[0].s === "DRAFT",
-    "concurrent release withdrawal denies and leaves the requisition unchanged",
+    contended && raceResult === false && raceAfter.rows[0].s === "DRAFT",
+    "synchronized release-withdrawal contention is proven and denied, leaving the requisition unchanged",
   );
 
   // Missing finance release denies.
@@ -1352,6 +1397,244 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
   await db.query(
     `UPDATE fin_releases SET state='TEST_APPROVED' WHERE organization_id=$1 AND unit_id=$2 AND location_id=$3`,
     [org, units.a2phc, locations.a2phc],
+  );
+
+  // --- Final closure: completed-state idempotency and exact-scope reads.
+
+  const idemReq = await engine.create(
+    identity("requester"),
+    randomUUID(),
+    "final-create",
+    a2Scope,
+    "FINAL-1",
+    "Final closure",
+    "2000.00",
+  );
+  await engine.transition(identity("requester"), randomUUID(), "final-submit", idemReq, "submit");
+  const submitReplay = await engine.transition(
+    identity("requester"),
+    randomUUID(),
+    "final-submit",
+    idemReq,
+    "submit",
+  );
+  const submitOtherActor = await engine.transition(
+    identity("coordinator"),
+    randomUUID(),
+    "final-submit",
+    idemReq,
+    "submit",
+  );
+  const submitNewKey = await engine.transition(
+    identity("requester"),
+    randomUUID(),
+    "final-submit-new",
+    idemReq,
+    "submit",
+  );
+  review(
+    submitReplay === true && submitOtherActor === false && submitNewKey === false,
+    "completed submit replays only the authorized key, actor and target",
+  );
+
+  await engine.transition(identity("coordinator"), randomUUID(), "final-review", idemReq, "review");
+  await engine.transition(identity("approver"), randomUUID(), "final-approve", idemReq, "approve");
+  await engine.transition(identity("cashier"), randomUUID(), "final-pay", idemReq, "pay");
+  const payReplay = await engine.transition(
+    identity("cashier"),
+    randomUUID(),
+    "final-pay",
+    idemReq,
+    "pay",
+  );
+  const payOtherActor = await engine.transition(
+    identity("cashier2"),
+    randomUUID(),
+    "final-pay",
+    idemReq,
+    "pay",
+  );
+  const payNewKey = await engine.transition(
+    identity("cashier"),
+    randomUUID(),
+    "final-pay-new",
+    idemReq,
+    "pay",
+  );
+  const payCount = await db.query(
+    `SELECT count(*)::int AS n FROM fin_journal_entries WHERE requisition_id=$1 AND kind='ADVANCE'`,
+    [idemReq],
+  );
+  review(
+    payReplay === true &&
+      payOtherActor === false &&
+      payNewKey === false &&
+      payCount.rows[0].n === 1,
+    "completed disbursement replays only the authorized key and actor, with one advance",
+  );
+
+  await engine.expense(
+    identity("requester"),
+    randomUUID(),
+    "final-expense",
+    idemReq,
+    "700.00",
+    "synthetic://final",
+  );
+  const expReplay = await engine.expense(
+    identity("requester"),
+    randomUUID(),
+    "final-expense",
+    idemReq,
+    "700.00",
+    "synthetic://final",
+  );
+  const expConflict = await engine.expense(
+    identity("requester"),
+    randomUUID(),
+    "final-expense",
+    idemReq,
+    "701.00",
+    "synthetic://final",
+  );
+  const expOtherActor = await engine.expense(
+    identity("dual"),
+    randomUUID(),
+    "final-expense",
+    idemReq,
+    "700.00",
+    "synthetic://final",
+  );
+  review(
+    expReplay === true && expConflict === false && expOtherActor === false,
+    "completed expense replays only the authorized actor and canonical payload",
+  );
+
+  await engine.transition(identity("finance"), randomUUID(), "final-verify", idemReq, "verify");
+  const verifyReplay = await engine.transition(
+    identity("finance"),
+    randomUUID(),
+    "final-verify",
+    idemReq,
+    "verify",
+  );
+  const verifyNewKey = await engine.transition(
+    identity("finance"),
+    randomUUID(),
+    "final-verify-new",
+    idemReq,
+    "verify",
+  );
+  review(
+    verifyReplay === true && verifyNewKey === false,
+    "completed verification replays only the original key",
+  );
+
+  await engine.transition(identity("poster"), randomUUID(), "final-post", idemReq, "post");
+  const postReplay = await engine.transition(
+    identity("poster"),
+    randomUUID(),
+    "final-post",
+    idemReq,
+    "post",
+  );
+  const postOtherActor = await engine.transition(
+    identity("poster2"),
+    randomUUID(),
+    "final-post",
+    idemReq,
+    "post",
+  );
+  const postNewKey = await engine.transition(
+    identity("poster"),
+    randomUUID(),
+    "final-post-new",
+    idemReq,
+    "post",
+  );
+  const postCount = await db.query(
+    `SELECT count(*)::int AS n FROM fin_vouchers WHERE requisition_id=$1`,
+    [idemReq],
+  );
+  review(
+    postReplay === true &&
+      postOtherActor === false &&
+      postNewKey === false &&
+      postCount.rows[0].n === 1,
+    "completed voucher posting rejects conflicting actor and unrelated key",
+  );
+
+  let scopeRejected = false;
+  try {
+    await db.query(
+      `INSERT INTO fin_requisitions
+        (id,organization_id,project_id,unit_id,location_id,reference,purpose,amount,status,requested_by_id)
+       VALUES (gen_random_uuid(),$1,$2,$3,$4,'BAD-SCOPE','Inconsistent',10,'DRAFT',$5)`,
+      [org, projects.a2phc, extraUnit, extraLocation, people.requester],
+    );
+  } catch {
+    scopeRejected = true;
+  }
+  let projectChangeRejected = false;
+  try {
+    await db.query(`UPDATE fin_requisitions SET project_id=$2 WHERE id=$1`, [
+      revReq,
+      projects.a2phc,
+    ]);
+  } catch {
+    projectChangeRejected = true;
+  }
+  review(
+    scopeRejected && projectChangeRejected,
+    "inconsistent stored project is rejected at the database boundary",
+  );
+
+  await db.query(
+    `UPDATE scoped_area_grants SET status='REVOKED', revoked_at=now(), revoked_by_id=$3
+      WHERE user_id=$1 AND project_id=$2`,
+    [people.outsider, projects.extra, people.admin],
+  );
+  const crossScopeDetail = await engine.detail(identity("outsider"), revReq);
+  const crossScopeList = await engine.list(identity("requester"), comScope);
+  const crossScopeDash = await engine.dashboard(identity("requester"), comScope);
+  review(
+    crossScopeDetail === null && crossScopeList.length === 0 && crossScopeDash === null,
+    "cross-scope detail, list and dashboard reads return nothing",
+  );
+
+  const apiConn = connect(database, apiRuntime);
+  await apiConn.connect();
+  const fresh = await apiConn.query(
+    `SELECT public.hsf_fin_recheck($1,$2,$3,$4::uuid,$5,$6,$7,$8::bigint) AS ok`,
+    [
+      environment,
+      issuer,
+      subject(2),
+      sessions.requester.provider,
+      org,
+      sessions.requester.browser,
+      sessions.requester.completion,
+      Date.now(),
+    ],
+  );
+  const stale = await apiConn.query(
+    `SELECT public.hsf_fin_recheck($1,$2,$3,$4::uuid,$5,$6,$7,$8::bigint) AS ok`,
+    [
+      environment,
+      issuer,
+      subject(2),
+      sessions.requester.provider,
+      org,
+      sessions.requester.browser,
+      sessions.requester.completion,
+      Date.now() - 20000,
+    ],
+  );
+  await apiConn.end();
+  review(
+    fresh.rows[0].ok === true && stale.rows[0].ok === false,
+    "post-lock freshness recheck accepts a fresh proof and rejects a stale one " +
+      JSON.stringify({ fresh: fresh.rows[0], stale: stale.rows[0] }),
   );
 
   await app.close();

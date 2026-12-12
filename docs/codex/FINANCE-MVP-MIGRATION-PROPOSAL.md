@@ -222,22 +222,85 @@ REVOKE ALL ON TABLE public.fin_requisitions, public.fin_advances, public.fin_exp
   public.fin_vouchers, public.fin_journal_entries, public.fin_journal_lines,
   public.fin_audits, public.fin_idempotency, public.fin_releases FROM PUBLIC;
 
-CREATE OR REPLACE FUNCTION public.hsf_fin_payload_sha256(p_payload text) RETURNS text
+-- Relational integrity for the stored requisition scope: the trigger rejects a
+-- unit/location pair that is not an active operational mapping, or a project
+-- that differs from the location's project. COM keeps null-project semantics
+-- because both sides are null.
+CREATE OR REPLACE FUNCTION public.hsf_fin_validate_requisition_scope() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE actual uuid;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.operational_unit_locations m
+     WHERE (m.organization_id, m.unit_id, m.location_id) =
+           (NEW.organization_id, NEW.unit_id, NEW.location_id)
+       AND m.status = 'ACTIVE') THEN
+    RAISE EXCEPTION 'Requisition scope is not an active operational unit/location';
+  END IF;
+  SELECT l.project_id INTO actual FROM public.locations l
+    WHERE (l.organization_id, l.id) = (NEW.organization_id, NEW.location_id);
+  IF actual IS DISTINCT FROM NEW.project_id THEN
+    RAISE EXCEPTION 'Requisition project does not match the location project';
+  END IF;
+  RETURN NEW;
+END;
+$fn$;
+DROP TRIGGER IF EXISTS "fin_requisition_scope_guard" ON public.fin_requisitions;
+CREATE TRIGGER "fin_requisition_scope_guard"
+  BEFORE INSERT OR UPDATE ON public.fin_requisitions
+  FOR EACH ROW EXECUTE FUNCTION public.hsf_fin_validate_requisition_scope();
+
+DROP FUNCTION IF EXISTS public.hsf_fin_payload_sha256(text);
+DROP FUNCTION IF EXISTS public.hsf_fin_claim(uuid,text,text,uuid,uuid,uuid,uuid,text,uuid);
+CREATE OR REPLACE FUNCTION public.hsf_fin_payload_sha256(p_payload jsonb) RETURNS text
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $fn$
-  SELECT encode(sha256(convert_to(COALESCE(p_payload,''),'UTF8')),'hex')
+  SELECT encode(sha256(convert_to(COALESCE(p_payload,'{}'::jsonb)::text,'UTF8')),'hex')
+$fn$;
+
+-- Read-only replay validation. It never inserts, so a completed-state request
+-- cannot manufacture an authorized replay by presenting an unrelated key.
+CREATE OR REPLACE FUNCTION public.hsf_fin_claim_check(
+  p_org uuid, p_action text, p_key text, p_actor uuid, p_unit uuid, p_location uuid,
+  p_target uuid, p_payload jsonb
+) RETURNS TABLE (found boolean, conflict boolean, result_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE v record; v_hash text;
+BEGIN
+  v_hash := public.hsf_fin_payload_sha256(p_payload);
+  SELECT i.result_id, i.actor_id, i.unit_id, i.location_id, i.target_id, i.payload_sha256
+    INTO v FROM public.fin_idempotency i
+   WHERE (i.organization_id,i.action,i.key) = (p_org,p_action,p_key)
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT false, false, NULL::uuid; RETURN;
+  END IF;
+  IF v.actor_id IS DISTINCT FROM p_actor
+     OR v.unit_id IS DISTINCT FROM p_unit
+     OR v.location_id IS DISTINCT FROM p_location
+     OR v.target_id IS DISTINCT FROM p_target
+     OR v.payload_sha256 IS DISTINCT FROM v_hash THEN
+    RETURN QUERY SELECT true, true, v.result_id; RETURN;
+  END IF;
+  RETURN QUERY SELECT true, false, v.result_id;
+END;
 $fn$;
 
 -- Claim or replay an idempotency key. The row is bound to the actor, the exact
--- operational scope, the target and the canonical payload digest. A conflicting
--- reuse returns conflict=true and must be denied; a matching replay returns the
--- original result without repeating the financial effect.
+-- operational scope, the target and the canonical structured payload digest. A
+-- conflicting reuse returns conflict=true and must be denied; a matching replay
+-- returns the original result without repeating the financial effect.
 CREATE OR REPLACE FUNCTION public.hsf_fin_claim(
   p_org uuid, p_action text, p_key text, p_actor uuid, p_unit uuid, p_location uuid,
-  p_target uuid, p_payload text, p_result uuid
+  p_target uuid, p_payload jsonb, p_result uuid
 ) RETURNS TABLE (claimed boolean, conflict boolean, result_id uuid)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE v record; v_hash text;
 BEGIN
+  SELECT * INTO v FROM public.hsf_fin_claim_check(p_org,p_action,p_key,p_actor,p_unit,
+    p_location,p_target,p_payload);
+  IF v.found THEN
+    RETURN QUERY SELECT false, v.conflict, v.result_id; RETURN;
+  END IF;
   v_hash := public.hsf_fin_payload_sha256(p_payload);
   INSERT INTO public.fin_idempotency
     (organization_id,action,key,actor_id,unit_id,location_id,target_id,payload_sha256,result_id)
@@ -246,18 +309,31 @@ BEGIN
   IF FOUND THEN
     RETURN QUERY SELECT true, false, p_result; RETURN;
   END IF;
-  SELECT i.result_id, i.actor_id, i.unit_id, i.location_id, i.target_id, i.payload_sha256
-    INTO v FROM public.fin_idempotency i
-   WHERE (i.organization_id,i.action,i.key) = (p_org,p_action,p_key)
-   FOR UPDATE;
-  IF v.actor_id IS DISTINCT FROM p_actor
-     OR v.unit_id IS DISTINCT FROM p_unit
-     OR v.location_id IS DISTINCT FROM p_location
-     OR v.target_id IS DISTINCT FROM p_target
-     OR v.payload_sha256 IS DISTINCT FROM v_hash THEN
-    RETURN QUERY SELECT false, true, v.result_id; RETURN;
+  SELECT * INTO v FROM public.hsf_fin_claim_check(p_org,p_action,p_key,p_actor,p_unit,
+    p_location,p_target,p_payload);
+  RETURN QUERY SELECT false, v.conflict, v.result_id;
+END;
+$fn$;
+
+-- Final authorization freshness check at the protected decision boundary. The
+-- account and durable session/completion rows are re-locked (already-held locks
+-- are re-acquired) and the signed proof is re-validated after the caller has
+-- taken the remaining blocking financial locks, including requisition locks.
+CREATE OR REPLACE FUNCTION public.hsf_fin_recheck(
+  p_environment text, p_issuer text, p_subject text, p_provider uuid,
+  p_org uuid, p_browser text, p_completion text, p_signed_at bigint
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE v_healthy boolean;
+BEGIN
+  SELECT i.healthy INTO v_healthy
+    FROM public.hsf_scoped_lock_identity(p_issuer, p_subject) i;
+  IF v_healthy IS NOT TRUE THEN RETURN false; END IF;
+  IF NOT public.hsf_scoped_lock_session(
+       p_environment, p_issuer, p_subject, p_provider, p_org, p_browser, p_completion) THEN
+    RETURN false;
   END IF;
-  RETURN QUERY SELECT false, false, v.result_id;
+  RETURN public.hsf_scoped_fresh(p_signed_at);
 END;
 $fn$;
 
@@ -388,8 +464,16 @@ BEGIN
     RETURN NULL;
   END IF;
   v_id := gen_random_uuid();
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,p_org,
+       p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.create','DENY','ACCESS_DENIED',
+      p_correlation,ctx.actor_id,ctx.organization_id,NULL);
+    RETURN NULL;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(p_org,'req.create',p_key,ctx.actor_id,
-    p_unit,p_location,NULL, p_reference || '|' || p_purpose || '|' || p_amount::text, v_id);
+    p_unit,p_location,NULL,
+    jsonb_build_object('reference',p_reference,'purpose',p_purpose,
+      'amount',(p_amount::numeric(14,2))), v_id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.requisition.create','DENY','IDEMPOTENCY_CONFLICT',
       p_correlation,ctx.actor_id,ctx.organization_id,NULL);
@@ -417,7 +501,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_transition(
   p_actor_column text
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; claim record;
+DECLARE req record; ctx record; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN
@@ -440,11 +524,17 @@ BEGIN
       ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
-  IF req.status = p_to THEN
-    PERFORM 1 FROM public.fin_idempotency
-      WHERE organization_id=req.organization_id AND action=p_action AND key=p_key;
-    IF FOUND THEN RETURN true; END IF;
+  -- Full replay validation at the protected boundary. A completed state cannot
+  -- be used to bypass the actor, scope, target and payload binding.
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,p_action,p_key,
+    ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation',p_action));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit(p_action,'DENY','IDEMPOTENCY_CONFLICT',p_correlation,
+      ctx.actor_id,req.organization_id,p_requisition);
+    RETURN false;
   END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> p_from THEN
     PERFORM public.hsf_fin_audit(p_action,'DENY','INVALID_STATE',p_correlation,
       ctx.actor_id,req.organization_id,p_requisition);
@@ -457,8 +547,15 @@ BEGIN
       ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit(p_action,'DENY','ACCESS_DENIED',p_correlation,
+      ctx.actor_id,req.organization_id,p_requisition);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,p_action,p_key,ctx.actor_id,
-    req.unit_id,req.location_id,req.id,'',req.id);
+    req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation',p_action),req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit(p_action,'DENY','IDEMPOTENCY_CONFLICT',p_correlation,
       ctx.actor_id,req.organization_id,p_requisition);
@@ -521,7 +618,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_pay(
   p_key text, p_requisition uuid
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; entry uuid; claim record;
+DECLARE req record; ctx record; entry uuid; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN
@@ -539,11 +636,14 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  IF req.status = 'ADVANCE_PAID' THEN
-    PERFORM 1 FROM public.fin_idempotency
-      WHERE organization_id=req.organization_id AND action='finance.requisition.pay' AND key=p_key;
-    IF FOUND THEN RETURN true; END IF;
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.requisition.pay',
+    p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.requisition.pay'));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
   END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> 'APPROVED' THEN
     PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','INVALID_STATE',p_correlation,ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
@@ -552,8 +652,14 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','SELF_APPROVAL',p_correlation,ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.requisition.pay',p_key,
-    ctx.actor_id,req.unit_id,req.location_id,req.id,'',req.id);
+    ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.requisition.pay'),req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -579,7 +685,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_expense(
   p_key text, p_requisition uuid, p_amount numeric, p_evidence text
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; adv numeric; claim record;
+DECLARE req record; ctx record; adv numeric; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN RETURN false; END IF;
@@ -594,6 +700,14 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.expense.submit',
+    p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('amount',(p_amount::numeric(14,2)),'evidence',p_evidence));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> 'ADVANCE_PAID' THEN
     PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','INVALID_STATE',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -606,9 +720,14 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','OVERSETTLE',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.expense.submit',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
-    p_amount::text || '|' || p_evidence, req.id);
+    jsonb_build_object('amount',(p_amount::numeric(14,2)),'evidence',p_evidence), req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -630,7 +749,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_verify(
   p_key text, p_requisition uuid
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; exp record; claim record;
+DECLARE req record; ctx record; exp record; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN RETURN false; END IF;
@@ -646,6 +765,14 @@ BEGIN
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
   SELECT * INTO exp FROM public.fin_expenses WHERE requisition_id=req.id FOR UPDATE;
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.expense.verify',
+    p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.expense.verify'));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> 'EXPENSE_SUBMITTED'
      OR req.requested_by_id = ctx.actor_id
      OR exp.submitted_by_id = ctx.actor_id THEN
@@ -655,8 +782,14 @@ BEGIN
       p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.expense.verify',p_key,
-    ctx.actor_id,req.unit_id,req.location_id,req.id,'',req.id);
+    ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.expense.verify'),req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -678,7 +811,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_post(
   p_key text, p_requisition uuid
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; exp record; entry uuid; claim record;
+DECLARE req record; ctx record; exp record; entry uuid; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN RETURN false; END IF;
@@ -693,17 +826,28 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  IF req.status = 'POSTED' AND EXISTS (SELECT 1 FROM public.fin_vouchers WHERE requisition_id=req.id) THEN
-    RETURN true;
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.voucher.post',
+    p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.voucher.post'));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
   END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> 'EXPENSE_VERIFIED' OR req.requested_by_id = ctx.actor_id THEN
     PERFORM public.hsf_fin_audit('finance.voucher.post','DENY',
       CASE WHEN req.requested_by_id = ctx.actor_id THEN 'SELF_APPROVAL' ELSE 'INVALID_STATE' END,
       p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.voucher.post',p_key,
-    ctx.actor_id,req.unit_id,req.location_id,req.id,'',req.id);
+    ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('operation','finance.voucher.post'),req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -733,7 +877,7 @@ CREATE OR REPLACE FUNCTION public.hsf_fin_reverse(
   p_key text, p_requisition uuid, p_reason text
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE req record; ctx record; src record; entry uuid; claim record;
+DECLARE req record; ctx record; src record; entry uuid; claim record; replay record;
 BEGIN
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition;
   IF NOT FOUND THEN RETURN false; END IF;
@@ -748,6 +892,14 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
+  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.requisition.reverse',
+    p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('reason',COALESCE(p_reason,'')));
+  IF replay.conflict THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
+  IF replay.found THEN RETURN true; END IF;
   IF req.status <> 'POSTED' OR req.requested_by_id = ctx.actor_id THEN
     PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY',
       CASE WHEN req.requested_by_id = ctx.actor_id THEN 'SELF_APPROVAL' ELSE 'INVALID_STATE' END,
@@ -758,8 +910,14 @@ BEGIN
     JOIN public.fin_vouchers v ON v.journal_entry_id = je.id
    WHERE je.requisition_id = req.id;
   IF NOT FOUND THEN RETURN false; END IF;
+  IF NOT public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,
+       req.organization_id,p_browser,p_completion,p_signed_at) THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
+    RETURN false;
+  END IF;
   SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.requisition.reverse',p_key,
-    ctx.actor_id,req.unit_id,req.location_id,req.id,COALESCE(p_reason,''),req.id);
+    ctx.actor_id,req.unit_id,req.location_id,req.id,
+    jsonb_build_object('reason',COALESCE(p_reason,'')),req.id);
   IF claim.conflict THEN
     PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -793,6 +951,8 @@ BEGIN
     p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
     req.organization_id,req.unit_id,req.location_id);
   IF ctx.reason IS DISTINCT FROM 'AUTHORIZED' THEN RETURN; END IF;
+  IF ctx.organization_id IS DISTINCT FROM req.organization_id
+     OR ctx.project_id IS DISTINCT FROM req.project_id THEN RETURN; END IF;
   RETURN QUERY SELECT req.id,req.reference,req.purpose,req.amount,req.status::text,
     req.organization_id,req.project_id,req.unit_id,req.location_id;
 END;
@@ -835,6 +995,7 @@ BEGIN
                     WHERE e.requisition_id=r.id AND l.account_code='EXPENSE-5000'),0)
       FROM public.fin_requisitions r
      WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+       AND r.project_id IS NOT DISTINCT FROM ctx.project_id
      ORDER BY r.created_at;
 END;
 $fn$;
@@ -856,35 +1017,44 @@ BEGIN
   RETURN QUERY
     SELECT
       COALESCE((SELECT sum(r.amount) FROM public.fin_requisitions r
-                 WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location),0),
+                 WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                   AND r.project_id IS NOT DISTINCT FROM ctx.project_id),0),
       COALESCE((SELECT sum(a.amount) FROM public.fin_advances a
                  JOIN public.fin_requisitions r ON r.id=a.requisition_id
-                WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location),0),
+                WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                  AND r.project_id IS NOT DISTINCT FROM ctx.project_id),0),
       COALESCE((SELECT sum(l.debit - l.credit) FROM public.fin_journal_lines l
                  JOIN public.fin_journal_entries e ON e.id=l.entry_id
                  JOIN public.fin_requisitions r ON r.id=e.requisition_id
                 WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                  AND r.project_id IS NOT DISTINCT FROM ctx.project_id
                   AND l.account_code='EXPENSE-5000'),0),
       COALESCE((SELECT sum(a.amount) FROM public.fin_advances a
                  JOIN public.fin_requisitions r ON r.id=a.requisition_id
-                WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location),0)
+                WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                  AND r.project_id IS NOT DISTINCT FROM ctx.project_id),0)
         - COALESCE((SELECT sum(l.debit - l.credit) FROM public.fin_journal_lines l
                      JOIN public.fin_journal_entries e ON e.id=l.entry_id
                      JOIN public.fin_requisitions r ON r.id=e.requisition_id
                     WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                      AND r.project_id IS NOT DISTINCT FROM ctx.project_id
                       AND l.account_code='EXPENSE-5000'),0),
       COALESCE((SELECT sum(l.credit)-sum(l.debit) FROM public.fin_journal_lines l
                  JOIN public.fin_journal_entries e ON e.id=l.entry_id
                  JOIN public.fin_requisitions r ON r.id=e.requisition_id
                 WHERE r.organization_id=p_org AND r.unit_id=p_unit AND r.location_id=p_location
+                  AND r.project_id IS NOT DISTINCT FROM ctx.project_id
                   AND l.account_code='CASH-1000'),0);
 END;
 $fn$;
 
 REVOKE ALL ON FUNCTION public.hsf_fin_assert_balanced() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.hsf_fin_reject_mutation() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.hsf_fin_payload_sha256(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.hsf_fin_claim(uuid,text,text,uuid,uuid,uuid,uuid,text,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.hsf_fin_validate_requisition_scope() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.hsf_fin_payload_sha256(jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.hsf_fin_claim_check(uuid,text,text,uuid,uuid,uuid,uuid,jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.hsf_fin_claim(uuid,text,text,uuid,uuid,uuid,uuid,jsonb,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.hsf_fin_recheck(text,text,text,uuid,uuid,text,text,bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.hsf_fin_authorize(text,text,text,text,uuid,text,text,bigint,uuid,uuid,uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.hsf_fin_audit(text,text,text,uuid,uuid,uuid,uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.hsf_fin_transition(text,uuid,text,text,uuid,text,text,bigint,text,uuid,text,text,"FinRequisitionStatus","FinRequisitionStatus",text) FROM PUBLIC;
