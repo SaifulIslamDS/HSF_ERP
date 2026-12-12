@@ -9,15 +9,15 @@ export default function NotFound() {
         <span>404</span>
         <h1>Page not found</h1>
         <p>
-          This route is not part of the approved HSF ERP UI blueprint. Return to the executive
-          workspace or open the complete module catalogue.
+          This route is not part of the authorized workspace. Unreleased and blueprint-only screens
+          are not served as operational pages.
         </p>
         <div className="hero-actions">
           <Link className="button button-green" href="/dashboard">
-            Executive overview
+            Return to workspace
           </Link>
-          <Link className="button" href="/administration/module-catalogue">
-            Module catalogue
+          <Link className="button" href="/sign-in">
+            Institutional sign-in
           </Link>
         </div>
       </section>

@@ -1,9 +1,14 @@
 # Next task — proposed G1-I4H hosted integration and December sequence
 
-**Status** R5 is accepted within the disposable scope. The 3 December 2026
-COM technical pilot target was missed. G1-I4C-F is local consolidation.
-Hosted configuration, migrations, activation and publication still need
-separate approval. The Cashbook pilot has its own scope and release decision.
+**Status** R5 is accepted within the disposable scope. P1-R security remediation
+and minimum grant administration are implemented and passed a fresh disposable
+PostgreSQL 17.12 acceptance run (70 PASS / 0 FAIL) on the restricted database
+logins. The 3 December 2026 COM technical pilot target was missed. G1-I4C-F is
+local consolidation. Hosted configuration, migrations, activation and
+publication still need separate approval. The Cashbook pilot has its own scope
+and release decision. A synthetic Finance MVP (shared engine, isolated API) is implemented and passed 33/0 on disposable PostgreSQL; its UI and production release remain open. Google enrollment and roster acceptance remain a separate
+deferred gate; preprovisioned synthetic identity acceptance is not Google
+enrollment or production readiness.
 
 ## Completed
 
@@ -67,6 +72,19 @@ Host NestJS separately at an approved HTTPS origin. The proposed
 [hosting runbook](G1-I4C-A-HOSTED-INTEGRATION-RUNBOOK.md) lists the five
 R5-verified SQL digests and server-variable contract. The runbook's
 December 3 target and outstanding disposable acceptance are historical.
+
+### G1-I4H-A backend health rehearsal
+
+The owner reported that `hsferp-api` exists as a separate Private
+Netlify project on the existing credit-based Free team, with Git builds
+stopped. The local candidate gives it a package-specific build and a
+native NestJS health-only Server entry. The frontend retains its
+existing project. The next proposed hosted action is one private draft
+for the Team Owner, after local validation and separate approval.
+Verify the publishing lock independently. Functional routes and
+secrets require a later approved design for runtime-only scoping and
+service-to-service access. See the
+[backend rehearsal procedure](../NETLIFY-DEPLOYMENT.md#g1-i4h-a-backend-health-rehearsal).
 
 ### Synthetic isolation in the existing Supabase project
 

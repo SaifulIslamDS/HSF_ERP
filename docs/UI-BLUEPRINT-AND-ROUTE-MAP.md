@@ -19,10 +19,37 @@ This document records the complete planned user-interface surface implemented fo
 
 ## Shared preview routes
 
-- `/dashboard` — Executive management overview
+The full catalogue is served under the development reference prefix:
+
+- `/development/blueprint` – Complete module catalogue
+- `/development/blueprint/<domain>/<screen>` – Any blueprint screen
 - Every registry or workflow route also supports a UI-only `/new` preview.
 - Every base route also supports a synthetic detail URL such as `/<route>/HSF-DEMO-001`.
 - Every base route also supports an `/edit` preview.
+
+The reference is available outside production builds, or when
+`HSF_ERP_BLUEPRINT_REFERENCE=1` is set. Unreleased blueprint paths outside this
+prefix return 404. They are never part of operational navigation, which is
+derived from released modules and backend-confirmed capabilities only.
+
+## Functional local demonstration routes
+
+These routes exist only inside the explicit loopback synthetic demonstration. In
+an ordinary build the demo guard fails and they return 404. They are
+database-backed through the shared synthetic finance engine and are not part of
+the 412-screen UI blueprint count.
+
+| Screen | Route | Notes |
+| --- | --- | --- |
+| Finance Workbench | `/finance/workbench` | Database-derived dashboard totals and recent transactions |
+| Requisition Register | `/finance/workbench/requisitions` | Create requisition, review and approval queues, permitted actions |
+| Requisition Detail | `/finance/workbench/requisitions/[id]` | Persisted record, workflow actions and audit history |
+| Cashbook | `/finance/workbench/cashbook` | Posted cash movements, receipts, payments and running balance |
+
+The operational finance aliases `/finance/dashboard`, `/finance/requisitions` and
+`/finance/cashbook` redirect to the matching workbench route while the demo is
+enabled. `/sign-in` is the HSF-branded Google-only institutional entry.
+
 
 ## Complete module route catalogue
 

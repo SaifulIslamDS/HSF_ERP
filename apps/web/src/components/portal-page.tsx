@@ -5,6 +5,9 @@ import { portalGroups, portalRouteCount } from "@/lib/portal-catalog";
 
 const lifecycle = ["Draft", "Submitted", "Under review", "Returned", "Approved", "Completed", "Verified", "Closed"];
 
+/** Blueprint screens live under the development reference, never at operational paths. */
+const blueprintHref = (path: string) => `/development/blueprint${path.startsWith("/") ? path : `/${path}`}`;
+
 const projectCards = [
   ["E4BL", "Education for Better Life", "Synthetic demo · 2 centres", "74%"],
   ["A2PHC", "Access to Primary Healthcare", "Synthetic demo · multi-district teams", "81%"],
@@ -254,14 +257,6 @@ function PageHeader({ resolution }: { resolution: PortalRouteResolution }) {
 
   return (
     <>
-      <div className="erp-breadcrumb">
-        <Link href="/dashboard">HSF ERP</Link>
-        <span>/</span>
-        <Link href={`/${route.group.slug}/${route.group.pages[0]?.slug ?? "dashboard"}`}>{route.group.title}</Link>
-        <span>/</span>
-        <strong>{actionTitle}</strong>
-      </div>
-
       <section className="erp-page-heading">
         <div>
           <div className="erp-heading-labels">
@@ -279,14 +274,14 @@ function PageHeader({ resolution }: { resolution: PortalRouteResolution }) {
                 Export preview
               </button>
               {route.kind !== "dashboard" && route.kind !== "report" ? (
-                <Link className="erp-button primary" href={`/${route.path}/new`}>
+                <Link className="erp-button primary" href={blueprintHref(`/${route.path}/new`)}>
                   <span>＋</span> New record
                 </Link>
               ) : null}
             </>
           ) : (
             <>
-              <Link className="erp-button secondary" href={`/${route.path}`}>
+              <Link className="erp-button secondary" href={blueprintHref(`/${route.path}`)}>
                 Cancel
               </Link>
               <button className="erp-button primary" type="button">
@@ -378,11 +373,11 @@ function ApprovalQueue() {
           <span>Decision workspace</span>
           <h3>Priority approval queue</h3>
         </div>
-        <Link href="/reports/pending-approvals">View all</Link>
+        <Link href={blueprintHref("/reports/pending-approvals")}>View all</Link>
       </div>
       <div className="erp-queue-list">
         {items.map(([ref, title, stage, due], index) => (
-          <Link href={`/requisitions/field-requisitions/${ref}`} key={ref}>
+          <Link href={blueprintHref(`/requisitions/field-requisitions/${ref}`)} key={ref}>
             <span className={`erp-queue-icon q-${index + 1}`}>{index + 1}</span>
             <span>
               <strong>{title}</strong>
@@ -408,8 +403,8 @@ function ExecutiveDashboard({ route }: { route: PortalRoute }) {
             Review the complete planned HSF ERP experience across planning, projects, finance, HR, education, health, procurement, meetings, training, evidence and reporting.
           </p>
           <div className="erp-hero-actions">
-            <Link className="erp-button light" href="/administration/module-catalogue">Explore all modules</Link>
-            <Link className="erp-button ghost" href="/reports/executive-dashboard">Open executive reports</Link>
+            <Link className="erp-button light" href={blueprintHref("/administration/module-catalogue")}>Explore all modules</Link>
+            <Link className="erp-button ghost" href={blueprintHref("/reports/executive-dashboard")}>Open executive reports</Link>
           </div>
         </div>
         <div className="erp-cycle-visual">
@@ -435,11 +430,11 @@ function ExecutiveDashboard({ route }: { route: PortalRoute }) {
             <span>Programme portfolio</span>
             <h3>Four core areas of impact</h3>
           </div>
-          <Link href="/projects/portfolio">Project portfolio</Link>
+          <Link href={blueprintHref("/projects/portfolio")}>Project portfolio</Link>
         </div>
         <div className="erp-project-grid">
           {projectCards.map(([code, title, detail, progress], index) => (
-            <Link href={`/projects/${["e4bl", "a2phc", "climate-action", "women-empowerment"][index]}`} key={code}>
+            <Link href={blueprintHref(`/projects/${["e4bl", "a2phc", "climate-action", "women-empowerment"][index]}`)} key={code}>
               <span>{code}</span>
               <div>
                 <strong>{title}</strong>
@@ -479,7 +474,7 @@ function ExecutiveDashboard({ route }: { route: PortalRoute }) {
           </div>
           <div className="erp-scope-list">
             {portalGroups.slice(0, 7).map((group) => (
-              <Link href={`/${group.slug}/${group.pages[0]?.slug}`} key={group.id}>
+              <Link href={blueprintHref(`/${group.slug}/${group.pages[0]?.slug}`)} key={group.id}>
                 <span>{group.code}</span>
                 <strong>{group.title}</strong>
                 <b>{group.pages.length}</b>
@@ -574,7 +569,7 @@ function DataTable({
                 {row.map((cell, cellIndex) => (
                   <td key={`${cell}-${cellIndex}`}>
                     {cellIndex === 0 ? (
-                      <Link href={`/${route.path}/${encodeURIComponent(firstCell)}`}><strong>{cell}</strong></Link>
+                      <Link href={blueprintHref(`/${route.path}/${encodeURIComponent(firstCell)}`)}><strong>{cell}</strong></Link>
                     ) : cellIndex === row.length - 1 ? (
                       <span className={`erp-status ${statusTone(cell)}`}><i />{cell}</span>
                     ) : (
@@ -738,11 +733,11 @@ function LibraryView({ route }: { route: PortalRoute }) {
         <label><span>⌕</span><input placeholder={`Search ${route.title.toLowerCase()}`} /></label>
         <select defaultValue="all"><option value="all">All categories</option><option>Policies</option><option>Evidence</option><option>Reports</option><option>Training materials</option></select>
         <button type="button" className="erp-button secondary">New folder</button>
-        <Link className="erp-button primary" href={`/${route.path}/new`}>Upload document</Link>
+        <Link className="erp-button primary" href={blueprintHref(`/${route.path}/new`)}>Upload document</Link>
       </section>
       <section className="erp-library-grid">
         {documents.map(([title, meta, status, version], index) => (
-          <Link href={`/${route.path}/DOC-DEMO-${String(index + 1).padStart(3, "0")}`} className="erp-document-card" key={title}>
+          <Link href={blueprintHref(`/${route.path}/DOC-DEMO-${String(index + 1).padStart(3, "0")}`)} className="erp-document-card" key={title}>
             <div className={`doc-type d-${(index % 4) + 1}`}><span>{["PDF", "ZIP", "PPT", "PDF", "DOC", "XLS"][index]}</span></div>
             <div><strong>{title}</strong><p>{meta}</p><span className={`erp-status ${statusTone(status)}`}><i />{status}</span></div>
             <b>{version}</b>
@@ -791,7 +786,7 @@ function ModuleCatalogueView() {
             </header>
             <div className="erp-catalogue-links">
               {group.pages.map((item) => (
-                <Link href={`/${group.slug}/${item.slug}`} key={`${group.id}-${item.slug}`}>
+                <Link href={blueprintHref(`/${group.slug}/${item.slug}`)} key={`${group.id}-${item.slug}`}>
                   <span>{item.title}</span>
                   <small>{item.kind ?? "registry"}</small>
                 </Link>
@@ -905,7 +900,7 @@ function DetailView({ route, recordId }: { route: PortalRoute; recordId: string 
     <>
       <section className="erp-detail-banner">
         <div><span className="erp-status warning"><i />Under review</span><h3>{recordId}</h3><p>Synthetic detail page for the {route.title.toLowerCase()} interface.</p></div>
-        <div><button className="erp-button secondary" type="button">Download</button><Link className="erp-button primary" href={`/${route.path}/edit`}>Edit preview</Link></div>
+        <div><button className="erp-button secondary" type="button">Download</button><Link className="erp-button primary" href={blueprintHref(`/${route.path}/edit`)}>Edit preview</Link></div>
       </section>
       <section className="erp-detail-layout">
         <div className="erp-detail-main">

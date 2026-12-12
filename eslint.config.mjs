@@ -6,6 +6,7 @@ export default tseslint.config(
     ignores: [
       "**/dist/**",
       "**/.next/**",
+      "**/.next-demo/**",
       "**/coverage/**",
       "**/node_modules/**",
       "**/src/generated/**",

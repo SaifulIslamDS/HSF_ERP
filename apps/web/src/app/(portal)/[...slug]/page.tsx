@@ -1,32 +1,30 @@
-import type { Metadata } from "next";
-import { notFound } from "next/navigation";
-import { PortalPage } from "@/components/portal-page";
-import { PortalShell } from "@/components/portal-shell";
-import { resolvePortalRoute } from "@/lib/portal-catalog";
+import { notFound, redirect } from "next/navigation";
+import { loadShellNavigation } from "@/lib/navigation.server";
+import { navigationHrefs } from "@/lib/operational-nav";
 
-type RouteProps = {
-  params: Promise<{ slug: string[] }>;
+/**
+ * Operational module paths that map onto the accepted finance implementation.
+ * The blueprint catalogue keeps its own `/finance/...` definitions; unreleased
+ * blueprint routes are no longer served here and return 404.
+ */
+const releasedFinanceAliases: Record<string, string> = {
+  "finance/dashboard": "/finance/workbench",
+  "finance/requisitions": "/finance/workbench/requisitions",
+  "finance/cashbook": "/finance/workbench/cashbook",
 };
 
-export async function generateMetadata({ params }: RouteProps): Promise<Metadata> {
-  const { slug } = await params;
-  const resolution = resolvePortalRoute(slug);
-  if (!resolution) return { title: "Page not found" };
-  return {
-    title:
-      resolution.action === "index" ? resolution.route.title : `${resolution.route.title} Preview`,
-    description: resolution.route.summary,
-  };
-}
+export const dynamic = "force-dynamic";
 
-export default async function PlannedModuleRoute({ params }: RouteProps) {
+export default async function PlannedModuleRoute({
+  params,
+}: {
+  params: Promise<{ slug: string[] }>;
+}) {
   const { slug } = await params;
-  const resolution = resolvePortalRoute(slug);
-  if (!resolution) notFound();
-
-  return (
-    <PortalShell pageTitle={resolution.route.title}>
-      <PortalPage resolution={resolution} />
-    </PortalShell>
-  );
+  const target = releasedFinanceAliases[slug.filter(Boolean).join("/")];
+  if (target) {
+    const navigation = await loadShellNavigation();
+    if (navigationHrefs(navigation).has(target)) redirect(target);
+  }
+  notFound();
 }

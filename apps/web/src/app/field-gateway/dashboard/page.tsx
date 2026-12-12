@@ -1,5 +1,7 @@
 import Link from "next/link";
-import { PortalShell } from "@/components/portal-shell";
+import { notFound } from "next/navigation";
+import { ErpShell } from "@/components/erp-shell";
+import { isBlueprintReferenceEnabled } from "@/lib/blueprint-reference";
 import styles from "./field-gateway.module.css";
 
 const syncStates = [
@@ -16,28 +18,28 @@ const pathways = [
     code: "HL",
     title: "A2PHC field health",
     text: "Patient registration, visit, consultation, referral, follow-up, camp summary and approved field expenses.",
-    href: "/a2phc/patient-registration",
+    href: "/development/blueprint/a2phc/patient-registration",
     action: "Open patient capture",
   },
   {
     code: "ED",
     title: "E4BL education",
     text: "Learner registration, enrolment, attendance, assessment, progression, materials and student-support follow-up.",
-    href: "/e4bl/student-attendance",
+    href: "/development/blueprint/e4bl/student-attendance",
     action: "Open attendance",
   },
   {
     code: "FN",
     title: "Field finance",
     text: "Expense, bill and voucher submission linked to project, location, approved account head, requisition/MFR and evidence.",
-    href: "/finance/bills",
+    href: "/development/blueprint/finance/bills",
     action: "Open bills",
   },
   {
     code: "PG",
     title: "Programme activity",
     text: "Activity completion, participant/reach data, evidence and field notes for Climate Action and other approved programmes.",
-    href: "/planning/daily-activities",
+    href: "/development/blueprint/planning/daily-activities",
     action: "Open activity capture",
   },
 ];
@@ -50,8 +52,9 @@ const queue = [
 ];
 
 export default function FieldGatewayDashboard() {
+  if (!isBlueprintReferenceEnabled()) notFound();
   return (
-    <PortalShell pageTitle="Field Data Gateway">
+    <ErpShell pageTitle="Field Data Gateway">
       <div className={styles.page}>
         <section className={styles.hero}>
           <div>
@@ -70,7 +73,7 @@ export default function FieldGatewayDashboard() {
               <strong>Offline · 4 records queued</strong>
               <p>Last successful sync: 08:42 AM</p>
             </div>
-            <Link href="/field-gateway/sync-centre">Open Sync Centre</Link>
+            <Link href="/development/blueprint/field-gateway/sync-centre">Open Sync Centre</Link>
           </div>
         </section>
 
@@ -179,7 +182,7 @@ export default function FieldGatewayDashboard() {
               <span>Device queue · synthetic demonstration</span>
               <h3>Records waiting to synchronize</h3>
             </div>
-            <Link href="/field-gateway/sync-conflicts">Review conflicts</Link>
+            <Link href="/development/blueprint/field-gateway/sync-conflicts">Review conflicts</Link>
           </header>
           <div className={styles.tableWrap}>
             <table>
@@ -226,6 +229,6 @@ export default function FieldGatewayDashboard() {
           </p>
         </section>
       </div>
-    </PortalShell>
+    </ErpShell>
   );
 }

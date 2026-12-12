@@ -1,8 +1,40 @@
 # HSF ERP — Current Status
 
 **Current version:** `v0.1.6`  
-**Stage:** Complete Management UI Blueprint; Functional Implementation Pending  
-**Last updated:** 25 November 2026
+**Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
+**Last updated:** 12 December 2026
+
+## Independent-review corrections — 12 December 2026
+
+Seven high-severity findings from the independent review were corrected before
+any commit:
+
+- **Authorization freshness.** `hsf_fin_authorize` share-locks the finance
+  release, keeps the accepted R5/P1-R lock order (identity, session/completion,
+  release, grant, requisition) and re-checks identity, session and proof
+  freshness after every lock wait.
+- **Exact scope.** The authorize function returns the authorized project; every
+  workflow function rejects a caller-supplied project or stored-scope mismatch
+  with `SCOPE_MISMATCH` and commits a denial audit. COM keeps null-project
+  semantics.
+- **Separation of duties.** Submission records `submitted_by_id/submitted_at`;
+  verification rejects both the requisition requester and the actual expense
+  submitter.
+- **Workflow history.** Submission no longer writes the reviewer columns;
+  submitter, reviewer, approver and verifier identities and timestamps persist
+  independently.
+- **Reversal accounting.** Recognized expense, outstanding advance and cash
+  balances derive from net journal movements. Reversing the 8,500 expense
+  restores a 10,000 outstanding advance, zero recognized expense and unchanged
+  10,000 net cash, with no second cash movement.
+- **Idempotency.** Keys bind the authorized actor, exact scope, operation,
+  target and canonical payload digest; conflicting reuse is denied and audited.
+- **Production exclusion.** The demo and blueprint guards reject production
+  unconditionally; the ordinary API build excludes `src/demo` and
+  `src/modules/pilot`; the demo has a separate `build:demo` composition.
+
+The synthetic database was upgraded in place from `finance-demo-1` to
+`finance-demo-2` after a `pg_dump`; all records and balances were preserved.
 
 ## Completed
 
@@ -446,3 +478,257 @@ deployment is locked and automatic publishing is disabled. Provider
 enrollment evidence, hosted migration and recovery, verified origins and
 release approval remain pending. See the
 [proposed December work packages](codex/NEXT-TASK.md).
+
+## G1-I4H-A Netlify backend health candidate
+
+On 3 December 2026 the owner reported that the separate `hsferp-api`
+project exists on the institutional credit-based Free team, is Private,
+and has Git builds stopped. Its initial deploy used frontend settings.
+The backend publishing lock remains unverified.
+
+The local candidate adds a package-specific Netlify build and a native
+Server entry that registers only NestJS health. The ordinary API, COM
+security controls and frontend build retain their existing wiring.
+The backend build passed in an isolated frozen hoisted checkout.
+Netlify tooling resolved the two project configurations separately.
+The packaged API ran on loopback from its extracted archive and
+returned only the expected health route.
+Hosted Server acceptance remains pending and is scoped to one
+credential-free draft. See the [backend rehearsal procedure](NETLIFY-DEPLOYMENT.md#g1-i4h-a-backend-health-rehearsal).
+
+## P1-R security remediation and minimum grant administration candidate
+
+P1-R responds to an independent Codex REVISE of the earlier P1A slice. All four
+findings are addressed in source and source-level tests. The database acceptance
+run is blocked, not passed.
+
+- **Authorization bypass.** The runtime role no longer holds any scoped table
+  `SELECT` or legacy session issuance. `packages/database/src/scoped-access.ts`
+  and every call now use a function-only client (`$queryRaw`/`$transaction`). A
+  scope tuple that belongs to another user cannot read the store, because the
+  reviewer function derives the actor from the signed identity and then requires
+  that actor's own R5 completion.
+- **R5 boundary.** `apps/api/src/modules/pilot/scoped-area.module.ts` keeps
+  ES256, issuer, audience, AAL2, environment binding, ingress host, the
+  completion possession credential, proof freshness, session expiry, revocation
+  and withdrawal. It calls `hsf_com_completion_id` rather than the legacy
+  activity check.
+- **Permission composition.** `scoped-area.policy.ts` requires exactly one
+  current, explicit `pilot.action.*` grant bound to the same organization,
+  project, unit and location. Cross-scope, duplicate, pending, revoked and
+  expired grants all deny. COM remains an operational unit with a null project.
+- **Audit.** Decisions and grant mutations write a constrained append-only row
+  in the same transaction. Audit failure rolls the protected transaction back.
+
+The new `docs/codex/P1-R-SCOPED-GRANT-MIGRATION-PROPOSAL.md` adds only
+`scoped_area_grants`, `scoped_area_releases` and `scoped_area_audits`, plus the
+caller-bound functions and default-disabled release rows. The four R5 SQL
+fences keep their accepted hashes. The Prisma schema mirrors the new tables.
+
+Minimum grant administration over real HTTP: list, create, independently
+approve, revoke, expiry, revocation and separation of duties, with
+self-grant, escalation and cross-scope administration denied. Validation this
+round: `verify:structure`, `verify:sensitive`, `verify:alignment`, lint,
+typecheck, 302 source tests and the full `pnpm build` pass.
+
+### Disposable PostgreSQL acceptance — 9 December 2026
+
+The approved EDB PostgreSQL 17.12 portable Windows x64 archive was downloaded
+to `D:\DevTools\PostgreSQL\17.12` and accepted only after its size
+(`386263884`) and SHA-256
+(`a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c`) and all
+six executable hashes matched the approved values. No service was installed and
+the existing program-files data directory was untouched.
+
+One fresh loopback-only cluster with SCRAM authentication applied the accepted
+baseline bootstrap plus the four SHA-256 pinned deltas (COM profile, ERP
+session, COM environment/flow, P1-R) in the accepted order, then ran numbered
+acceptance cases with synthetic fixtures, most recently 70 PASS / 0 FAIL. Cases
+cover actual runtime privileges on both restricted logins, prohibited legacy
+issuance, exact-scope authorization, R5 environment and completion enforcement,
+proof freshness and replay, default-disabled release (area and grant
+administration), grant issuance/approval/revocation/expiry, self-grant,
+escalation, beneficiary and requester approval, cross-scope and separation of
+duties, audit immutability and rollback, a synchronized concurrent-withdrawal
+race on both sides, and preview isolation. Denials assert the exact status and
+committed audit reason on the real restricted logins, not just through
+TypeScript types.
+
+The closure review's three blockers are resolved in this candidate: grant
+authorization binds to the exact qualifying locked grant row with `SELECT ...
+INTO STRICT` (no weaker secondary lookup) and includes user-role validity,
+exact action, organization, project, unit and location; grant administration
+has its own default-disabled release; protected decisions lock account then
+session then grant, re-check account/session/proof freshness after the wait,
+and pass the signed proof timestamp for database-side freshness enforcement;
+verified-caller denials commit a constrained audit row.
+
+Earlier acceptance also corrected three test/migration defects within the
+approved P1-R scope: the release-route CHECK now permits digits (`e4bl`),
+`hsf_com_api_enforced` is evaluated on the bound API login, and
+`hsf_scoped_require` is granted as the guard's read-only permission check. The
+server was stopped, all test-owned processes ended, and each temporary cluster
+directory is removed by the runner. The verified portable binaries are retained
+at `D:\MyProjects\DevTools\PostgreSQL\17.12\pgsql\bin` (originally acquired at
+`D:\DevTools\PostgreSQL\17.12`).
+
+## Finance MVP (synthetic) — 9 December 2026
+
+A single shared database-backed financial engine serves COM Head Office, E4BL
+Hazaribagh and A2PHC Bogura. It implements requisition creation and submission,
+coordinator review, budget/authority approval, advance disbursement, expense and
+evidence submission, Finance verification, voucher approval and posting,
+Cashbook and advance balance, and dashboard totals. It is test-only and isolated
+from the ordinary AppModule and deployed ingress; the finance runtime has
+function-only database privilege.
+
+Controls enforced at the database boundary: exact scoped action grants,
+independent default-disabled finance releases, no requester/beneficiary
+approval, validated state transitions, NUMERIC(14,2) money, balanced journals
+via a deferred constraint trigger, atomic audit, idempotency keys plus
+unique journal-kind indexes and row locks to prevent duplicate posting,
+immutable posted entries and controlled reversals, and no second cash outflow
+when an advance is settled.
+
+The mandatory demonstration (A2PHC Bogura: requisition 10000, advance 10000,
+verified expense 8500, outstanding 1500) is persisted from real transaction
+records and derives net cash outflow of 10000, not 18500. A fresh disposable
+PostgreSQL 17.12 run passed 33 finance acceptance cases with 0 failures, and the
+P1-R acceptance still passes 70/0. Account codes, approval authorities, roles
+and budget fixtures are clearly synthetic and do not establish HSF policy.
+
+The finance UI (requisition form, approval actions, expense verification,
+Cashbook table, dashboard) is not implemented in this sprint; the engine is
+exercised through the isolated API and integration harness. Known limitation:
+no production finance release, host integration or institutional approval
+threshold is approved.
+
+## Local synthetic finance UI demonstration — 10 December 2026
+
+The management demonstration composition is now implemented locally. It is
+disabled by default in ordinary builds and binds loopback only.
+
+- **Database:** a dedicated `hsf_demo` database in a separate PostgreSQL 17.12
+  cluster at `.local-demo/pgdata`, port `55432`; synthetic records persist across
+  browser refreshes and normal API/web/PostgreSQL restarts. Reset is guarded by
+  a cluster marker and a `demo_meta` database marker.
+- **API:** an isolated demo entry (`apps/api/src/demo/main.ts`) that refuses to
+  start unless `HSF_DEMO_MODE=local-synthetic` and `NODE_ENV=test`, binds
+  `127.0.0.1`, reuses the accepted R5 session minting and finance guard, and
+  exchanges credentials only over loopback with a per-start bridge secret. The
+  ordinary `AppModule` does not import it.
+- **Web:** database-backed workbench routes under `/finance/workbench`
+  (dashboard, requisition register and create form, requisition detail with
+  backend-computed actions and audit history, cashbook with running balance).
+  The routes return 404 unless the explicit loopback demo guard is satisfied.
+  The banner and preview strip display **LOCAL SYNTHETIC DEMO**.
+- **Read model:** `docs/codex/FINANCE-DEMO-READ-PROPOSAL.md` adds read-only,
+  caller-bound list/detail/history/capability/cash-movement projections. It does
+  not modify the accepted finance migration; the five reviewed SQL hashes are
+  unchanged.
+- **Actors:** seven synthetic identities (requester, coordinator, approver,
+  cashier, finance verifier, voucher poster, unauthorized outsider) with exact
+  scope grants in COM Head Office, E4BL Hazaribagh and A2PHC Bogura. Switching
+  identity is a local demonstration convenience; every action is still
+  authorized by the backend and audited.
+
+Verification on 10 December 2026:
+
+- Demo workflow and database checks: 39 PASS / 0 FAIL
+  (`node scripts/demo/verify-demo.mjs`) covering the BDT 10,000 requisition,
+  10,000 advance, 8,500 verified expense, 1,500 outstanding advance, 10,000 net
+  cash outflow, unauthorized and self-approval denial, duplicate posting,
+  cashbook single movement, balanced journal entries, detail/history reads, and
+  server-rendered totals after refresh and after a full stop/start.
+- Preserved acceptance suites: finance 33 PASS / 0 FAIL; P1-R 70 PASS / 0 FAIL.
+- Repository gates: `verify:structure`, `verify:sensitive`, `format:check`,
+  `lint`, `typecheck`, `test:run` (serial; 315 tests) and the full production
+  build all pass.
+
+**Limitations.** Browser automation tooling is not installed, so a real
+click-through was not executed. The same server actions, credential exchange,
+finance guard and database functions were exercised over HTTP, and the pages
+were verified by server-rendered HTML. The browser form wiring, redirects and
+pending states are typechecked and built but not clicked in a browser. The demo
+establishes no real HSF identity, approval authority, threshold, chart of
+accounts or hosted release. No commit, push or deployment was performed.
+
+## Role-based navigation and institutional sign-in alignment — 10 December 2026
+
+A recoverable local checkpoint was created first under
+`.local-demo/checkpoints/20261210-104054/` (source archive, binary diff against
+`00d4fc5`, and a `pg_dump` custom-format dump with 349 TOC entries). No commit,
+push or deployment was performed, and the demo database was not reset.
+
+### Hydration finding
+
+`id="dummybodyid"` and `suppressHydrationWarning` do not occur anywhere in the
+application source or served HTML. The reported mismatch is consistent with a
+browser-extension injected attribute, which is why it disappears in Incognito.
+The root layout, the `body` element and hydration warnings were left unchanged.
+
+### Authorized operational navigation
+
+- `apps/web/src/lib/operational-nav.ts` defines the released module catalogue and
+  a default-deny capability filter. Dashboard, requisitions and cashbook are the
+  only operational items; each requires a backend-reported capability.
+- `apps/web/src/lib/navigation.server.ts` derives groups, quick actions, the
+  authenticated identity and the authorized scopes on the server from the
+  demo context and the accepted finance guard. If capabilities cannot be
+  confirmed, nothing is rendered.
+- `PortalShell` is now a compact, collapsible shell with one authorized-route
+  search, breadcrumbs, capability-gated quick actions, the current identity and
+  scope in the header, and responsive navigation. Screen counts, blueprint
+  badges and the preview strip were removed from the operational interface.
+- The workbench layout fails closed for an identity with no finance capability,
+  so the unauthorized synthetic identity receives no finance content or links.
+- Navigation is display only. API, release, scope-grant and database checks are
+  unchanged and remain authoritative.
+
+### Released routes and blueprint reference
+
+- `/finance/dashboard`, `/finance/requisitions` and `/finance/cashbook` redirect
+  to `/finance/workbench`, `/finance/workbench/requisitions` and
+  `/finance/workbench/cashbook` while the synthetic demo is enabled.
+- The complete 413-route catalogue is preserved. It is served only under
+  `/development/blueprint` (and `/development/blueprint/...`) and is enabled
+  outside production builds or with `HSF_ERP_BLUEPRINT_REFERENCE=1`.
+  Unreleased blueprint paths now return 404. `/field-gateway/dashboard` is
+  gated the same way.
+
+### Institutional sign-in page
+
+`/sign-in` is a simple HSF-branded page whose only action is **Sign in with
+Google**. It reads no `NEXT_PUBLIC_*` roster variable. The action is inert and
+the page explains the configuration state until
+`HSF_ERP_INSTITUTIONAL_AUTH=enabled` and the complete protected server
+configuration are present. Hosted Supabase, Netlify and Google provider
+settings were not changed, and the accepted R5 implementation was not replaced.
+The `/auth/com/*` handlers remain unregistered in ordinary builds, so hosted
+enrollment and Google acceptance are still pending.
+
+### Verification evidence — 10 December 2026
+
+- Running-stack HTTP verification: **39 PASS / 0 FAIL**
+  (default dashboards, per-role menus, hidden dashboard/cashbook for the
+  requester, default-deny outsider, scope re-derivation, capability-gated
+  aliases, 404 for unreleased routes, blueprint reference, sign-in page,
+  anonymous API denial, no `dummybodyid`, persisted totals
+  10000 / 8500 / 1500 / 10000).
+- Web unit tests: **65 PASS / 0 FAIL**, including 17 new navigation, blueprint
+  and sign-in configuration tests.
+- Workspace checks: `verify:structure`, `verify:sensitive`, `format:check`,
+  `lint`, `typecheck` and all 12 `test:run` tasks pass (332 tests).
+- Disposable acceptance reruns: finance **33 PASS / 0 FAIL**; P1-R
+  **70 PASS / 0 FAIL**. Both used their own temporary PostgreSQL 17.12 clusters.
+- Ordinary production build probe (`next start` on loopback, demo environment
+  unset, preview gate disabled): `/finance/workbench`, `/finance/dashboard` and
+  `/development/blueprint` return 404; `/dashboard` redirects 307 to
+  `/sign-in`; `/sign-in` returns 200 with the Google action disabled.
+- Demo restarted with `stop-demo.ps1` and `start-demo.ps1 -Fresh`; synthetic
+  records persisted.
+
+**Not run.** Hosted Google OAuth enrollment and Supabase/Netlify acceptance
+(not authorized), a real browser click-through (no browser automation
+installed), and `verify-demo.mjs` (it requires a freshly reset database and the
+existing synthetic records were preserved).

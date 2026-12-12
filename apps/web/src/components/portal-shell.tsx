@@ -2,34 +2,105 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import type { ChangeEvent, ReactNode } from "react";
-import { useMemo, useState } from "react";
-import { portalGroups, portalRouteCount } from "@/lib/portal-catalog";
+import { usePathname, useRouter } from "next/navigation";
+import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { DemoContextBar } from "@/components/finance-workbench/context-bar";
+import type { ShellNavigation } from "@/lib/navigation.server";
+import { matchNavigation, searchAuthorizedNavigation } from "@/lib/operational-nav";
 
-export function PortalShell({ children, pageTitle }: { children: ReactNode; pageTitle: string }) {
+const collapsedStorageKey = "hsf-erp-sidebar-collapsed";
+
+const stateMessage: Record<ShellNavigation["state"], string> = {
+  ready: "",
+  "signed-out": "Sign in to see the modules assigned to your role.",
+  unavailable:
+    "Module permissions could not be confirmed. Nothing is shown until the server answers.",
+  "no-access": "No released module is assigned to this identity and scope.",
+};
+
+function NavIcon({ href }: { href: string }) {
+  if (href === "/finance/workbench") return <span aria-hidden="true">▦</span>;
+  if (href === "/finance/workbench/cashbook") return <span aria-hidden="true">▤</span>;
+  return <span aria-hidden="true">↳</span>;
+}
+
+export function PortalShell({
+  children,
+  pageTitle,
+  navigation,
+}: {
+  children: ReactNode;
+  pageTitle: string;
+  navigation: ShellNavigation;
+}) {
   const pathname = usePathname();
+  const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [navigationQuery, setNavigationQuery] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
+  const [query, setQuery] = useState("");
 
-  const groups = useMemo(() => {
-    const query = navigationQuery.trim().toLowerCase();
-    if (!query) return portalGroups;
+  useEffect(() => {
+    try {
+      setCollapsed(window.localStorage.getItem(collapsedStorageKey) === "1");
+    } catch {
+      // Storage can be unavailable; the expanded layout remains usable.
+    }
+  }, []);
 
-    return portalGroups
-      .map((group) => ({
-        ...group,
-        pages: group.pages.filter((item) =>
-          `${item.title} ${group.title}`.toLowerCase().includes(query),
-        ),
-      }))
-      .filter((group) => group.pages.length > 0);
-  }, [navigationQuery]);
+  const toggleCollapsed = () => {
+    setCollapsed((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(collapsedStorageKey, next ? "1" : "0");
+      } catch {
+        // Ignore storage failures.
+      }
+      return next;
+    });
+  };
+
+  const active = useMemo(
+    () => matchNavigation(navigation.groups, pathname),
+    [navigation.groups, pathname],
+  );
+  const heading = active?.item.title ?? pageTitle;
+  const results = useMemo(
+    () => searchAuthorizedNavigation(navigation.groups, query),
+    [navigation.groups, query],
+  );
+  const mobileItems = useMemo(
+    () => navigation.groups.flatMap((group) => group.items).slice(0, 3),
+    [navigation.groups],
+  );
 
   const closeMenu = () => setMenuOpen(false);
 
+  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      setQuery("");
+      return;
+    }
+    if (event.key === "Enter" && results[0]) {
+      event.preventDefault();
+      router.push(results[0].item.href);
+      setQuery("");
+    }
+  };
+
+  useEffect(() => {
+    const onShortcut = (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        document.getElementById("erp-route-search")?.focus();
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
+
   return (
-    <main className="erp-shell">
+    <main className={`erp-shell ${collapsed ? "is-collapsed" : ""}`}>
       <button
         className={`erp-overlay ${menuOpen ? "is-visible" : ""}`}
         aria-label="Close navigation"
@@ -51,7 +122,7 @@ export function PortalShell({ children, pageTitle }: { children: ReactNode; page
             </span>
             <span>
               <strong>HSF ERP</strong>
-              <small>Complete UI blueprint</small>
+              <small>Human Safety Foundation</small>
             </span>
           </Link>
           <button type="button" className="erp-close" onClick={closeMenu} aria-label="Close menu">
@@ -59,76 +130,70 @@ export function PortalShell({ children, pageTitle }: { children: ReactNode; page
           </button>
         </div>
 
-        <div className="erp-nav-search">
-          <span aria-hidden="true">⌕</span>
-          <input
-            value={navigationQuery}
-            onChange={(event: ChangeEvent<HTMLInputElement>) =>
-              setNavigationQuery(event.target.value)
-            }
-            placeholder="Find a module or page"
-            aria-label="Search navigation"
-          />
-        </div>
-
-        <nav className="erp-nav" aria-label="HSF ERP modules">
-          <Link
-            className={`erp-nav-main ${pathname === "/dashboard" ? "active" : ""}`}
-            href="/dashboard"
-            onClick={closeMenu}
-          >
-            <span className="erp-nav-code">EX</span>
-            <span>
-              <strong>Executive Overview</strong>
-              <small>Leadership workspace</small>
-            </span>
-          </Link>
-
-          {groups.map((group) => {
-            const activeGroup = pathname.startsWith(`/${group.slug}/`);
-            return (
-              <details
-                className="erp-nav-group"
-                key={group.id}
-                open={activeGroup || Boolean(navigationQuery)}
-              >
-                <summary>
-                  <span className="erp-nav-code">{group.code}</span>
-                  <span>
-                    <strong>{group.shortTitle}</strong>
-                    <small>{group.pages.length} screens</small>
-                  </span>
-                  <i aria-hidden="true">⌄</i>
-                </summary>
-                <div className="erp-nav-pages">
-                  {group.pages.map((item) => {
-                    const href = `/${group.slug}/${item.slug}`;
-                    return (
-                      <Link
-                        className={pathname === href ? "active" : ""}
-                        href={href}
-                        key={href}
-                        onClick={closeMenu}
-                      >
-                        <span>{item.title}</span>
-                        <b>UI</b>
-                      </Link>
-                    );
-                  })}
-                </div>
-              </details>
-            );
-          })}
+        <nav className="erp-nav" aria-label="Authorized modules">
+          {navigation.groups.length === 0 ? (
+            <p className="erp-nav-empty">{stateMessage[navigation.state]}</p>
+          ) : (
+            navigation.groups.map((group) => {
+              const groupActive = group.items.some(
+                (item) => pathname === item.href || pathname.startsWith(item.href + "/"),
+              );
+              return (
+                <details
+                  className="erp-nav-group"
+                  key={group.id}
+                  open={groupActive ? true : undefined}
+                >
+                  <summary title={group.title}>
+                    <span className="erp-nav-code">{group.code}</span>
+                    <span>
+                      <strong>{group.title}</strong>
+                      <small>{group.description}</small>
+                    </span>
+                    <i aria-hidden="true">⌄</i>
+                  </summary>
+                  <div className="erp-nav-pages">
+                    {group.items.map((item) => {
+                      const isActive =
+                        pathname === item.href ||
+                        (item.href !== "/finance/workbench" &&
+                          pathname.startsWith(item.href + "/"));
+                      return (
+                        <Link
+                          className={isActive ? "active" : ""}
+                          href={item.href}
+                          key={item.href}
+                          onClick={closeMenu}
+                          aria-current={isActive ? "page" : undefined}
+                          title={item.description}
+                        >
+                          <NavIcon href={item.href} />
+                          <span>{item.title}</span>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </details>
+              );
+            })
+          )}
         </nav>
 
         <div className="erp-sidebar-foot">
-          <div>
-            <strong>{portalRouteCount} planned screens</strong>
-            <p>Complete management UI. No live data or business workflow is connected.</p>
-          </div>
-          <Link href="/" onClick={closeMenu}>
-            Public overview <span>↗</span>
-          </Link>
+          {navigation.demo ? (
+            <div>
+              <strong>Local synthetic demonstration</strong>
+              <p>
+                Every identity, amount and approval is synthetic. Navigation does not grant access;
+                the API and database still authorize each request.
+              </p>
+            </div>
+          ) : null}
+          {navigation.blueprintReferenceHref ? (
+            <Link href={navigation.blueprintReferenceHref} onClick={closeMenu}>
+              Route blueprint reference <span aria-hidden="true">↗</span>
+            </Link>
+          ) : null}
         </div>
       </aside>
 
@@ -145,71 +210,162 @@ export function PortalShell({ children, pageTitle }: { children: ReactNode; page
               <span />
               <span />
             </button>
+            <button
+              type="button"
+              className="erp-collapse-button"
+              onClick={toggleCollapsed}
+              aria-pressed={collapsed}
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            >
+              <span aria-hidden="true">{collapsed ? "»" : "«"}</span>
+            </button>
             <div>
               <p>Human Safety Foundation</p>
-              <h1>{pageTitle}</h1>
+              <h1>{heading}</h1>
             </div>
           </div>
 
           <div className="erp-topbar-actions">
-            <label className="erp-global-search">
+            <div className="erp-search">
               <span aria-hidden="true">⌕</span>
-              <input placeholder="Search the ERP preview" aria-label="Global search preview" />
-              <kbd>⌘ K</kbd>
-            </label>
-            <button className="erp-icon-button" type="button" aria-label="Notifications">
-              <span>♢</span>
-              <i>4</i>
-            </button>
-            <button className="erp-user-button" type="button" aria-label="User menu preview">
-              <b>DA</b>
-              <span>
-                <strong>Demo Administrator</strong>
-                <small>Management UI preview</small>
-              </span>
-              <i>⌄</i>
-            </button>
+              <input
+                id="erp-route-search"
+                value={query}
+                onChange={(event: ChangeEvent<HTMLInputElement>) => setQuery(event.target.value)}
+                onKeyDown={onSearchKeyDown}
+                placeholder="Search authorized pages"
+                aria-label="Search authorized pages"
+                autoComplete="off"
+              />
+              <kbd>⌘K</kbd>
+              {query.trim() && results.length > 0 ? (
+                <div className="erp-search-results" role="listbox" aria-label="Authorized pages">
+                  {results.map((result) => (
+                    <Link
+                      href={result.item.href}
+                      key={`${result.group.id}-${result.item.href}`}
+                      onClick={() => setQuery("")}
+                    >
+                      <span>{result.item.title}</span>
+                      <small>{result.groupTitle}</small>
+                    </Link>
+                  ))}
+                </div>
+              ) : null}
+              {query.trim() && results.length === 0 ? (
+                <div className="erp-search-results is-empty">
+                  <span>No authorized page matches that search.</span>
+                </div>
+              ) : null}
+            </div>
+
+            <details className="erp-identity">
+              <summary className="erp-user-button" aria-label="Identity and operational scope">
+                <b>{navigation.identity?.initials ?? "HS"}</b>
+                <span>
+                  <strong>{navigation.identity?.displayName ?? "Not signed in"}</strong>
+                  <small>
+                    {navigation.identity
+                      ? `${navigation.identity.roleLabel}${
+                          navigation.scope ? ` · ${navigation.scope.label}` : ""
+                        }`
+                      : "Institutional sign-in required"}
+                  </small>
+                </span>
+                <i aria-hidden="true">⌄</i>
+              </summary>
+              <div className="erp-identity-menu">
+                {navigation.identity ? (
+                  <div className="erp-identity-meta">
+                    <strong>{navigation.identity.displayName}</strong>
+                    <span>{navigation.identity.roleLabel}</span>
+                    <span>{navigation.identity.email}</span>
+                    {navigation.scope ? <span>Scope: {navigation.scope.label}</span> : null}
+                  </div>
+                ) : (
+                  <div className="erp-identity-meta">
+                    <strong>Not signed in</strong>
+                    <span>Authorized personnel only.</span>
+                    <Link href="/sign-in">Open institutional sign-in</Link>
+                  </div>
+                )}
+
+                {navigation.demo && navigation.identity ? (
+                  <div className="erp-demo-controls">
+                    <span className="erp-demo-label">Synthetic demo controls</span>
+                    <p>
+                      Demonstration only. This switch never authenticates the ordinary application.
+                    </p>
+                    <DemoContextBar
+                      actorKey={navigation.identity.key}
+                      areaKey={navigation.scope?.key ?? ""}
+                      actors={navigation.actors}
+                      areas={navigation.scopes.length > 0 ? navigation.scopes : []}
+                      compact
+                    />
+                  </div>
+                ) : null}
+
+                {navigation.blueprintReferenceHref ? (
+                  <Link className="erp-identity-link" href={navigation.blueprintReferenceHref}>
+                    Route blueprint reference
+                  </Link>
+                ) : null}
+              </div>
+            </details>
           </div>
         </header>
 
-        <div className="erp-preview-strip">
-          <span>UI BLUEPRINT</span>
-          <p>All information displayed is synthetic and presented only for management review.</p>
-          <Link href="/administration/module-catalogue">View module catalogue</Link>
+        <div className="erp-page">
+          <div className="erp-context-row">
+            <nav className="erp-breadcrumb" aria-label="Breadcrumb">
+              <Link href="/dashboard">HSF ERP</Link>
+              {active ? (
+                <>
+                  <span aria-hidden="true">/</span>
+                  <span>{active.group.title}</span>
+                </>
+              ) : null}
+              <span aria-hidden="true">/</span>
+              <strong>{heading}</strong>
+            </nav>
+            {navigation.quickActions.length > 0 ? (
+              <div className="erp-quick-actions" aria-label="Quick actions">
+                {navigation.quickActions.slice(0, 3).map((action) => (
+                  <Link className="erp-quick-action" href={action.href} key={action.title}>
+                    {action.title}
+                  </Link>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {children}
         </div>
 
-        <div className="erp-page">{children}</div>
-
         <footer className="erp-footer">
-          <span>HSF ERP · Complete management UI blueprint</span>
-          <span>Human Safety Foundation · Always we are...</span>
+          <span>Human Safety Foundation · ERP</span>
+          <span>
+            {navigation.demo
+              ? "Local synthetic demonstration · No real personal or financial records"
+              : "Institutional system · Authorized personnel only"}
+          </span>
         </footer>
       </section>
 
       <nav className="erp-mobile-nav" aria-label="Mobile quick navigation">
-        <Link className={pathname === "/dashboard" ? "active" : ""} href="/dashboard">
-          <span>⌂</span>Overview
-        </Link>
-        <Link
-          className={pathname.startsWith("/planning/") ? "active" : ""}
-          href="/planning/dashboard"
-        >
-          <span>◎</span>Plans
-        </Link>
-        <Link
-          className={pathname.startsWith("/requisitions/") ? "active" : ""}
-          href="/requisitions/dashboard"
-        >
-          <span>↳</span>Approvals
-        </Link>
-        <Link
-          className={pathname.startsWith("/reports/") ? "active" : ""}
-          href="/reports/dashboard"
-        >
-          <span>▥</span>Reports
-        </Link>
+        {mobileItems.map((item) => {
+          const isActive = pathname === item.href || pathname.startsWith(item.href + "/");
+          return (
+            <Link className={isActive ? "active" : ""} href={item.href} key={item.href}>
+              <NavIcon href={item.href} />
+              {item.title === "Requisitions & approvals" ? "Requisitions" : item.title}
+            </Link>
+          );
+        })}
         <button type="button" onClick={() => setMenuOpen(true)}>
-          <span>☰</span>More
+          <span aria-hidden="true">☰</span>More
         </button>
       </nav>
     </main>
