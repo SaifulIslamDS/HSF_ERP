@@ -63,6 +63,26 @@ for (const [, id, slug] of groups) {
 assert.ok(contract.auditable_events.includes("authorization_denied"));
 assert.ok(contract.decision_order.includes("location_scope"));
 assert.ok(contract.decision_order.includes("delegation_authority_and_separation_of_duties"));
+// Approved navigation and sign-in changes in 54d4af6 replace the public blueprint shell.
+// Keep the original baseline intact and verify each replacement byte for byte.
+const navigationPins = new Map(
+  Object.entries({
+    "apps/web/src/app/(portal)/[...slug]/page.tsx":
+      "de9dd5780ebc50ff43b4f589f7575c6371f3525e060cc58c73d41d9a7a768795",
+    "apps/web/src/app/dashboard/page.tsx":
+      "1f83b344652fbcbe4fc031446d5f757becadea944a6677624e78dbdbd88b3e81",
+    "apps/web/src/app/field-gateway/dashboard/page.tsx":
+      "5cceaf673dda536e19536acb222f8b64f5ddeef738f5ed4ecbd39c4088dc1e34",
+    "apps/web/src/app/globals.css":
+      "2a5de9ca162bd40fbc9b5ddd5ff32540f57fcdb85c8e28abb557a983b22fd3a2",
+    "apps/web/src/app/not-found.tsx":
+      "d9fc22e847d6db80ee5b449b610106e25245b6ab4ec96f6f5698909557dcb449",
+    "apps/web/src/components/portal-page.tsx":
+      "37eb60bb158984edeec1b1a094addc8abef0a0174d3120101c5d0df321fd7474",
+    "apps/web/src/components/portal-shell.tsx":
+      "abc543f4232e283fbb328136e0814981b86b02984c0ae2b82cfd0182a131f08b",
+  }),
+);
 for (const [path, expected] of Object.entries(baseline.files)) {
   let source = read(path);
   if (
@@ -88,7 +108,7 @@ for (const [path, expected] of Object.entries(baseline.files)) {
   const expectedHash =
     path === "apps/web/src/app/layout.tsx"
       ? "b6e7a5df3312a21470e5fa1c4171f9c71cc2acb02e80ac88a4bd06f6c5a8f0fb"
-      : expected;
+      : (navigationPins.get(path) ?? expected);
   assert.equal(actual, expectedHash, `Unexpected UI modification: ${path}`);
 }
 console.log(

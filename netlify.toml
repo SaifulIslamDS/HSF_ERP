@@ -1,8 +1,10 @@
 [build]
-  command = "corepack pnpm --filter @hsf/web build"
+  command = "corepack pnpm exec turbo run build --filter=@hsf/web"
   publish = "apps/web/.next"
 
 [build.environment]
+  # Prisma client generation requires a URL. The frontend build never connects.
+  DATABASE_URL = "postgresql://127.0.0.1:1/unused"
   NODE_VERSION = "24.18.0"
   PNPM_VERSION = "11.10.0"
 

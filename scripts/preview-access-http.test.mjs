@@ -63,6 +63,10 @@ async function startPreview(idleMinutes = "") {
     NODE_ENV: "production",
     NEXT_TELEMETRY_DISABLED: "1",
     HSF_ERP_ACCESS_GATE_ENABLED: "true",
+    HSF_ERP_BLUEPRINT_REFERENCE: "true",
+    HSF_DEMO_MODE: "local-synthetic",
+    HSF_DEMO_API_URL: "http://127.0.0.1:" + port,
+    HSF_DEMO_BRIDGE_SECRET: randomBytes(32).toString("hex"),
     HSF_ERP_ACCESS_PIN: pin,
     HSF_ERP_ACCESS_SECRET: randomBytes(48).toString("hex"),
     HSF_ERP_PUBLIC_URL: origin,
@@ -166,19 +170,46 @@ test("authentication responses prohibit storage and set secure cookie attributes
   session = cookie.split(";")[0];
 });
 
-test("authenticated dashboard and module HTML and Flight all prohibit storage", async () => {
+test("a preview PIN grants no ERP identity and HTML and Flight prohibit storage", async () => {
   assert.ok(session, "synthetic preview session is available");
-  for (const page of ["/dashboard", modulePath]) {
-    const html = await request(page, { headers: { Cookie: session } });
-    assertNoStorage(html, 200, page + " HTML");
+  const headers = { Cookie: session };
+  const dashboard = await request("/dashboard", { headers });
+  assertNoStorage(dashboard, 307, "dashboard requires institutional sign-in");
+  assert.equal(destination(dashboard).href, origin + "/sign-in");
+  const login = await request("/sign-in", { headers });
+  assertNoStorage(login, 200, "institutional sign-in HTML");
+  assert.match(await login.text(), /Authorized personnel only/);
+  for (const page of [
+    modulePath,
+    "/finance/workbench",
+    "/finance/workbench/requisitions",
+    "/finance/workbench/requisitions/00000000-0000-4000-8000-000000000001",
+    "/finance/workbench/cashbook",
+    "/development/blueprint",
+    "/development/blueprint/finance/dashboard",
+    "/field-gateway/dashboard",
+    "/finance/dashboard",
+  ]) {
+    const html = await request(page, { headers });
+    assertNoStorage(html, 404, page + " HTML");
     assert.ok(html.headers.get("content-type")?.startsWith("text/html"));
-    const body = await html.text();
-    assert.ok(body.includes("All information displayed is synthetic"), "synthetic preview notice");
-
+    assert.doesNotMatch(
+      await html.text(),
+      /All information displayed is synthetic|Synthetic Unauthorized Identity/,
+    );
+  }
+  for (const page of ["/dashboard", modulePath, "/sign-in"]) {
     await assertIdleFlight(page, session, 30);
   }
-  const api = await request(unknownApi, { headers: { Cookie: session } });
-  assertNoStorage(api, 404, "authenticated API namespace fallback");
+  for (const path of [
+    unknownApi,
+    "/api/v1/demo/credentials/requester",
+    "/api/v1/finance/a2phc/dashboard",
+  ]) {
+    const api = await request(path, { headers });
+    assertNoStorage(api, 404, path);
+    assert.equal(api.headers.has("set-cookie"), false);
+  }
 });
 
 test("public branding, hashed static assets, and health remain available", async () => {
@@ -223,9 +254,9 @@ test("the normal web build leaves COM auth and functional profile wiring disable
   const profile = await request("/administration/organization-profile", {
     headers: { Cookie: session },
   });
-  assertNoStorage(profile, 200, "existing profile blueprint");
+  assertNoStorage(profile, 404, "profile blueprint excluded in production");
   const html = await profile.text();
-  assert.ok(html.includes("All information displayed is synthetic"));
+  assert.ok(!html.includes("All information displayed is synthetic"));
   assert.ok(!html.includes("Synthetic COM Head Office profile for integration testing."));
 });
 

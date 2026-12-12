@@ -70,13 +70,13 @@ const no = (t) => {
 const review = (c, t) => (c ? ok(t) : no(t));
 // Synchronization primitive: waits until a real backend is blocked on a lock,
 // rather than assuming a fixed delay proves contention.
-const waitForBlockedBackend = async (observer, timeoutMs = 8000) => {
+const waitForBlockedBackend = async (observer, blocker, timeoutMs = 8000) => {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const result = await observer.query(
       `SELECT count(*)::int AS n FROM pg_stat_activity
-        WHERE datname = $1 AND usename <> current_user AND wait_event_type = 'Lock'`,
-      [database],
+        WHERE datname = $1 AND usename = $2 AND wait_event_type = 'Lock' AND $3 = ANY(pg_blocking_pids(pid))`,
+      [database, apiRuntime, blocker],
     );
     if (result.rows[0].n > 0) return true;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -103,7 +103,7 @@ const REVIEWED = {
   "docs/codex/P1-R-SCOPED-GRANT-MIGRATION-PROPOSAL.md":
     "048b8c42ba478f18b4a9fe099dd324323e9f74b1832ca9e4e8f007f1a34176af",
   "docs/codex/FINANCE-MVP-MIGRATION-PROPOSAL.md":
-    "27cde31892e4725ba84c38a899ee1142affef072511c1b48f2f82d326f9dd873",
+    "ee02578354f5d575631465fc935a895f136da29a6aad85e64f319b586dcb3bcb",
   "docs/codex/FINANCE-DEMO-READ-PROPOSAL.md":
     "863940293520bc304e0700eba16abb1d1e563504d2c6668599f1c58f2e17928d",
 };
@@ -1360,7 +1360,7 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
   await new Promise((resolve) => setTimeout(resolve, 0));
   const observer = connect(database, owner);
   await observer.connect();
-  const contended = await waitForBlockedBackend(observer);
+  const contended = await waitForBlockedBackend(observer, admin2.processID);
   await admin2.query("COMMIT");
   await admin2.end();
   const raceResult = await blocked;
@@ -1377,6 +1377,114 @@ INSERT INTO fin_releases (environment,organization_id,unit_id,location_id,state,
     contended && raceResult === false && raceAfter.rows[0].s === "DRAFT",
     "synchronized release-withdrawal contention is proven and denied, leaving the requisition unchanged",
   );
+
+  // Exercise the real transaction and its 1500 ms statement timeout. Start with a
+  // valid proof near the end of its 15 s window, then observe the exact blocker
+  // before crossing expiry. A timeout, missing grant or pre-expired proof fails.
+  const lockedId = await engine.create(
+    identity("requester"),
+    randomUUID(),
+    "lock-create",
+    a2Scope,
+    "LOCK|A",
+    "B",
+    "12.00",
+  );
+  assert.ok(lockedId);
+  const collision = await engine.create(
+    identity("requester"),
+    randomUUID(),
+    "lock-create",
+    a2Scope,
+    "LOCK",
+    "A|B",
+    "12.00",
+  );
+  review(collision === null, "canonical payload distinguishes delimiter collisions");
+
+  const locker = connect(database, owner);
+  await locker.connect();
+  try {
+    for (const mode of ["expired submit", "fresh submit", "expired replay", "expired create"]) {
+      const creating = mode === "expired create";
+      const fresh = mode === "fresh submit";
+      const key = creating ? "blocked-create" : "blocked-submit";
+      const correlation = randomUUID();
+      const snapshot = async () =>
+        (
+          await db.query(
+            `SELECT to_jsonb(r) AS record, status,
+          (SELECT count(*)::int FROM fin_idempotency WHERE key=$2) AS keys,
+          (SELECT count(*)::int FROM fin_requisitions WHERE reference='CREATELOCK') AS created
+          FROM fin_requisitions r WHERE id=$1`,
+            [lockedId, key],
+          )
+        ).rows[0];
+      const original = await snapshot();
+      await locker.query("BEGIN");
+      let pending;
+      try {
+        if (creating) {
+          // An uncommitted competing reservation disappears on rollback.
+          await locker.query(
+            `INSERT INTO fin_idempotency(organization_id,action,key,actor_id,unit_id,location_id,payload_sha256,result_id)
+             VALUES($1,'req.create',$2,$3,$4,$5,'pending',gen_random_uuid())`,
+            [org, key, people.requester, units.a2phc, locations.a2phc],
+          );
+        } else {
+          await locker.query("SELECT id FROM fin_requisitions WHERE id=$1 FOR UPDATE", [lockedId]);
+        }
+        const who = identity("requester");
+        if (!fresh) who.signedAt -= 14300;
+        pending = creating
+          ? engine.create(who, correlation, key, a2Scope, "CREATELOCK", "Blocked create", "12.00")
+          : engine.transition(who, correlation, key, lockedId, "submit");
+        // Observe rejections now, then propagate them after releasing the lock.
+        pending.catch(() => {});
+        assert.ok(await waitForBlockedBackend(db, locker.processID, 1000), mode + " must block");
+        const age = async () =>
+          Number(
+            (
+              await db.query(
+                "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint - $1::bigint AS ms",
+                [who.signedAt],
+              )
+            ).rows[0].ms,
+          );
+        const before = await age();
+        assert.ok(before >= 0 && before < 15000, mode + " initially valid");
+        if (!fresh) await new Promise((resolve) => setTimeout(resolve, 15030 - before));
+        assert.equal((await age()) < 15000, fresh, mode + " proof age at release");
+      } finally {
+        await locker.query("ROLLBACK");
+      }
+      const result = await pending;
+      const audit = (
+        await db.query("SELECT decision,reason FROM fin_audits WHERE correlation_id=$1", [
+          correlation,
+        ])
+      ).rows;
+      const state = await snapshot();
+      if (!fresh)
+        assert.deepEqual(state, original, mode + " must leave requisition and keys unchanged");
+      assert.deepEqual(
+        audit,
+        [
+          fresh
+            ? { decision: "ALLOW", reason: "AUTHORIZED" }
+            : { decision: "DENY", reason: "ACCESS_DENIED" },
+        ],
+        mode + " exact committed audit",
+      );
+      const submitted = mode !== "expired submit";
+      assert.equal(state.status, submitted ? "SUBMITTED" : "DRAFT");
+      assert.equal(state.keys, !creating && submitted ? 1 : 0);
+      assert.equal(state.created, 0);
+      review(result === (creating ? null : fresh), mode + " after proven lock contention");
+    }
+  } finally {
+    await locker.end();
+  }
 
   // Missing finance release denies.
   await db.query(

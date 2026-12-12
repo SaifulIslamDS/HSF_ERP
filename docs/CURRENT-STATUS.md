@@ -6,8 +6,8 @@
 
 ## Independent-review corrections — 12 December 2026
 
-Seven high-severity findings from the independent review were corrected before
-any commit:
+The initial independent review identified seven findings. The changes below
+include the follow-up corrections from executable acceptance.
 
 - **Authorization freshness.** `hsf_fin_authorize` share-locks the finance
   release, keeps the accepted R5/P1-R lock order (identity, session/completion,
@@ -38,11 +38,12 @@ The synthetic database was upgraded in place from `finance-demo-1` to
 
 ### Final closure — 12 December 2026
 
-The remaining three review findings were closed at the database boundary:
+The follow-up review covered three database controls.
 
 - **Authorization freshness.** `hsf_fin_recheck` re-locks the account and
-  durable session and re-validates the signed proof after the requisition,
-  advance and expense locks, before the idempotency claim and mutation. The
+  durable session. `hsf_fin_guard_claim` checks eligibility after key lookup
+  or reservation, before replay success or financial mutation. Expiry rolls
+  back a new reservation and commits a correlated denial. The
   P1-R release read now share-locks the release row so a concurrent withdrawal
   serializes against authorization.
 - **Exact scope.** A requisition scope trigger enforces the active
@@ -55,6 +56,22 @@ The remaining three review findings were closed at the database boundary:
 
 The demonstration database was upgraded in place from `finance-demo-2` to
 `finance-demo-3` after a second `pg_dump`; records and balances were preserved.
+
+### Local release verification, 12 December 2026
+
+- Disposable PostgreSQL acceptance covers confirmed blocking, proof expiry on
+  submission, replay and creation, a fresh control and canonical payloads.
+  The isolated version 3 to 4 upgrade preserved all finance rows. The persistent
+  demo remains untouched.
+- The UI contract pins the approved navigation files. A preview PIN leaves
+  institutional sign-in and module authorization in force. The production
+  HTTP suite checks no-store responses with synthetic flags enabled.
+- Count the workspace Vitest cases separately from the seven built HTTP cases.
+  The earlier 68/70 P1-R result lacked per-request diagnostics. Repeated
+  disposable runs passed 70/70 with correlated ALLOW audits for both reads.
+- Lint and type checking build dependency declarations first. The frontend Netlify
+  command builds workspace dependencies and keeps the API deployment separate.
+  No hosted changes or operational rollout are included.
 
 ## Completed
 

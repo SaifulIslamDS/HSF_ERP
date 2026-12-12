@@ -30,10 +30,10 @@ Publish directory:   blank in the UI
 Functions directory: blank
 ```
 
-The committed configuration runs:
+Turbo builds the auth and database workspace exports before Next.js. The frontend build uses a credential-free loopback placeholder for Prisma generation and requires no database connection. The committed configuration runs
 
 ```text
-corepack pnpm --filter @hsf/web build
+corepack pnpm exec turbo run build --filter=@hsf/web
 ```
 
 and publishes:
@@ -83,6 +83,7 @@ Functional milestones will document their own required environment variables bef
 Run with Node 24.18.0 and pnpm 11.10.0:
 
 ```powershell
+$env:DATABASE_URL = "postgresql://127.0.0.1:1/unused"
 pnpm install --frozen-lockfile
 pnpm verify:structure
 pnpm verify:sensitive
@@ -90,7 +91,7 @@ pnpm format:check
 pnpm lint
 pnpm typecheck
 pnpm test:run
-pnpm --filter @hsf/web build
+pnpm exec turbo run build --filter=@hsf/web
 ```
 
 Only claim a production-ready build after these commands complete successfully in a correctly provisioned environment.

@@ -748,13 +748,16 @@ INSERT INTO external_identities (id, issuer, subject, organization_id, user_id) 
     a2phc: "BOGURA",
   };
   for (const [area, code] of Object.entries(allowed)) {
+    const started = Date.now();
     const response = await as(area, "/pilot/scoped-area/" + area);
+    const audit = await auditFor(response.correlation);
     review(
       response.status === 200 &&
         response.cache === "private, no-store, max-age=0" &&
         response.body?.synthetic === true &&
-        response.body?.record?.code === code,
-      `authorized ${area.toUpperCase()} scope returns only its own record (${code})`,
+        response.body?.record?.code === code &&
+        audit?.decision === "ALLOW",
+      `authorized ${area.toUpperCase()} scope returns only its own record (${code}) HTTP ${response.status} audit=${audit?.decision}/${audit?.reason} elapsed=${Date.now() - started}ms`,
     );
   }
 

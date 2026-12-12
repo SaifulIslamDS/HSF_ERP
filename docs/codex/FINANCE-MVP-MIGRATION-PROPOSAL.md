@@ -167,7 +167,7 @@ UPDATE "fin_idempotency" i
        target_id = COALESCE(i.target_id, i.result_id),
        payload_sha256 = COALESCE(i.payload_sha256, '')
   FROM "fin_requisitions" r
- WHERE r.id = i.result_id;
+ WHERE r.id = i.result_id AND i.actor_id IS NULL;
 
 -- Independent, default-disabled release per finance area (unit + location).
 CREATE TABLE IF NOT EXISTS "fin_releases" (
@@ -436,6 +436,42 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
           p_correlation, p_actor, p_org, p_requisition)
 $fn$;
 
+-- A NULL result probes for a completed replay before the workflow state check.
+-- A non-NULL result reserves the key. Both paths can block, including on an
+-- uncommitted unique-index entry. The exception block rolls back only this
+-- reservation if eligibility expires, leaving the caller free to audit DENY.
+CREATE OR REPLACE FUNCTION public.hsf_fin_guard_claim(
+  p_environment text, p_issuer text, p_subject text, p_provider uuid,
+  p_browser text, p_completion text, p_signed_at bigint,
+  p_org uuid, p_action text, p_key text, p_actor uuid, p_unit uuid, p_location uuid,
+  p_target uuid, p_payload jsonb, p_result uuid DEFAULT NULL
+) RETURNS TABLE (denial text, replayed boolean, result_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE v record;
+BEGIN
+  IF p_result IS NULL THEN
+    SELECT * INTO v FROM public.hsf_fin_claim_check(p_org,p_action,p_key,p_actor,
+      p_unit,p_location,p_target,p_payload);
+    replayed := v.found;
+  ELSE
+    SELECT * INTO v FROM public.hsf_fin_claim(p_org,p_action,p_key,p_actor,
+      p_unit,p_location,p_target,p_payload,p_result);
+    replayed := NOT v.claimed;
+  END IF;
+  IF public.hsf_fin_recheck(p_environment,p_issuer,p_subject,p_provider,p_org,
+       p_browser,p_completion,p_signed_at) IS NOT TRUE THEN
+    RAISE SQLSTATE 'HF001' USING MESSAGE = 'Finance authorization expired';
+  END IF;
+  IF v.conflict THEN denial := 'IDEMPOTENCY_CONFLICT'; END IF;
+  result_id := v.result_id;
+  RETURN NEXT;
+EXCEPTION WHEN SQLSTATE 'HF001' THEN
+  RETURN QUERY SELECT 'ACCESS_DENIED'::text, false, NULL::uuid;
+END;
+$fn$;
+REVOKE ALL ON FUNCTION public.hsf_fin_guard_claim(text,text,text,uuid,text,text,bigint,
+  uuid,text,text,uuid,uuid,uuid,uuid,jsonb,uuid) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.hsf_fin_create(
   p_environment text, p_correlation uuid, p_issuer text, p_subject text,
   p_provider uuid, p_browser text, p_completion text, p_signed_at bigint,
@@ -470,16 +506,18 @@ BEGIN
       p_correlation,ctx.actor_id,ctx.organization_id,NULL);
     RETURN NULL;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(p_org,'req.create',p_key,ctx.actor_id,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    p_org,'req.create',p_key,ctx.actor_id,
     p_unit,p_location,NULL,
     jsonb_build_object('reference',p_reference,'purpose',p_purpose,
       'amount',(p_amount::numeric(14,2))), v_id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.requisition.create','DENY','IDEMPOTENCY_CONFLICT',
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.create','DENY',claim.denial,
       p_correlation,ctx.actor_id,ctx.organization_id,NULL);
     RETURN NULL;
   END IF;
-  IF NOT claim.claimed THEN RETURN claim.result_id; END IF;
+  IF claim.replayed THEN RETURN claim.result_id; END IF;
   INSERT INTO public.fin_requisitions
     (id,organization_id,project_id,unit_id,location_id,reference,purpose,amount,status,requested_by_id)
   VALUES (v_id,p_org,p_project,p_unit,p_location,p_reference,p_purpose,p_amount,'DRAFT',ctx.actor_id);
@@ -526,15 +564,17 @@ BEGIN
   END IF;
   -- Full replay validation at the protected boundary. A completed state cannot
   -- be used to bypass the actor, scope, target and payload binding.
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,p_action,p_key,
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,p_action,p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation',p_action));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit(p_action,'DENY','IDEMPOTENCY_CONFLICT',p_correlation,
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit(p_action,'DENY',replay.denial,p_correlation,
       ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> p_from THEN
     PERFORM public.hsf_fin_audit(p_action,'DENY','INVALID_STATE',p_correlation,
       ctx.actor_id,req.organization_id,p_requisition);
@@ -553,15 +593,17 @@ BEGIN
       ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,p_action,p_key,ctx.actor_id,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,p_action,p_key,ctx.actor_id,
     req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation',p_action),req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit(p_action,'DENY','IDEMPOTENCY_CONFLICT',p_correlation,
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit(p_action,'DENY',claim.denial,p_correlation,
       ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   IF p_actor_column = 'submitted' THEN
     UPDATE public.fin_requisitions SET status=p_to, submitted_by_id=ctx.actor_id,
       submitted_at=clock_timestamp(), updated_at=clock_timestamp() WHERE id=p_requisition;
@@ -636,14 +678,16 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.requisition.pay',
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.requisition.pay',
     p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.requisition.pay'));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY',replay.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> 'APPROVED' THEN
     PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','INVALID_STATE',p_correlation,ctx.actor_id,req.organization_id,p_requisition);
     RETURN false;
@@ -657,14 +701,16 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.requisition.pay',p_key,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.requisition.pay',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.requisition.pay'),req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.pay','DENY',claim.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   entry := gen_random_uuid();
   INSERT INTO public.fin_journal_entries(id,organization_id,requisition_id,kind,memo,posted_by_id)
     VALUES (entry,req.organization_id,req.id,'ADVANCE','Synthetic advance disbursement',ctx.actor_id);
@@ -700,14 +746,16 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.expense.submit',
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.expense.submit',
     p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('amount',(p_amount::numeric(14,2)),'evidence',p_evidence));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY',replay.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> 'ADVANCE_PAID' THEN
     PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','INVALID_STATE',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
@@ -725,14 +773,16 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.expense.submit',p_key,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.expense.submit',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('amount',(p_amount::numeric(14,2)),'evidence',p_evidence), req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.expense.submit','DENY',claim.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   INSERT INTO public.fin_expenses(id,requisition_id,amount,evidence_ref,submitted_by_id,submitted_at)
     VALUES (gen_random_uuid(),req.id,p_amount,p_evidence,ctx.actor_id,clock_timestamp());
   UPDATE public.fin_requisitions SET status='EXPENSE_SUBMITTED', updated_at=clock_timestamp() WHERE id=req.id;
@@ -765,14 +815,16 @@ BEGIN
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
   SELECT * INTO exp FROM public.fin_expenses WHERE requisition_id=req.id FOR UPDATE;
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.expense.verify',
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.expense.verify',
     p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.expense.verify'));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY',replay.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> 'EXPENSE_SUBMITTED'
      OR req.requested_by_id = ctx.actor_id
      OR exp.submitted_by_id = ctx.actor_id THEN
@@ -787,14 +839,16 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.expense.verify',p_key,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.expense.verify',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.expense.verify'),req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.expense.verify','DENY',claim.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   UPDATE public.fin_expenses SET verified_by_id=ctx.actor_id, verified_at=clock_timestamp()
     WHERE requisition_id=req.id;
   UPDATE public.fin_requisitions SET status='EXPENSE_VERIFIED', updated_at=clock_timestamp() WHERE id=req.id;
@@ -826,14 +880,16 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.voucher.post',
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.voucher.post',
     p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.voucher.post'));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY',replay.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> 'EXPENSE_VERIFIED' OR req.requested_by_id = ctx.actor_id THEN
     PERFORM public.hsf_fin_audit('finance.voucher.post','DENY',
       CASE WHEN req.requested_by_id = ctx.actor_id THEN 'SELF_APPROVAL' ELSE 'INVALID_STATE' END,
@@ -845,14 +901,16 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.voucher.post',p_key,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.voucher.post',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('operation','finance.voucher.post'),req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.voucher.post','DENY',claim.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   SELECT * INTO exp FROM public.fin_expenses WHERE requisition_id=req.id;
   entry := gen_random_uuid();
   INSERT INTO public.fin_journal_entries(id,organization_id,requisition_id,kind,memo,posted_by_id)
@@ -892,14 +950,16 @@ BEGIN
     RETURN false;
   END IF;
   SELECT * INTO req FROM public.fin_requisitions WHERE id=p_requisition FOR UPDATE;
-  SELECT * INTO replay FROM public.hsf_fin_claim_check(req.organization_id,'finance.requisition.reverse',
+  SELECT * INTO replay FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.requisition.reverse',
     p_key,ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('reason',COALESCE(p_reason,'')));
-  IF replay.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF replay.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY',replay.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF replay.found THEN RETURN true; END IF;
+  IF replay.replayed THEN RETURN true; END IF;
   IF req.status <> 'POSTED' OR req.requested_by_id = ctx.actor_id THEN
     PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY',
       CASE WHEN req.requested_by_id = ctx.actor_id THEN 'SELF_APPROVAL' ELSE 'INVALID_STATE' END,
@@ -915,14 +975,16 @@ BEGIN
     PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','ACCESS_DENIED',p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  SELECT * INTO claim FROM public.hsf_fin_claim(req.organization_id,'finance.requisition.reverse',p_key,
+  SELECT * INTO claim FROM public.hsf_fin_guard_claim(
+    p_environment,p_issuer,p_subject,p_provider,p_browser,p_completion,p_signed_at,
+    req.organization_id,'finance.requisition.reverse',p_key,
     ctx.actor_id,req.unit_id,req.location_id,req.id,
     jsonb_build_object('reason',COALESCE(p_reason,'')),req.id);
-  IF claim.conflict THEN
-    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY','IDEMPOTENCY_CONFLICT',p_correlation,ctx.actor_id,req.organization_id,req.id);
+  IF claim.denial IS NOT NULL THEN
+    PERFORM public.hsf_fin_audit('finance.requisition.reverse','DENY',claim.denial,p_correlation,ctx.actor_id,req.organization_id,req.id);
     RETURN false;
   END IF;
-  IF NOT claim.claimed THEN RETURN true; END IF;
+  IF claim.replayed THEN RETURN true; END IF;
   entry := gen_random_uuid();
   INSERT INTO public.fin_journal_entries(id,organization_id,requisition_id,kind,memo,posted_by_id,reverses_id)
     VALUES (entry,req.organization_id,req.id,'REVERSAL','Synthetic controlled reversal',ctx.actor_id,src.id);

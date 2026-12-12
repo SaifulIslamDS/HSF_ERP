@@ -25,6 +25,14 @@ Before this navigation work a local checkpoint was created at
 `pg_dump` of `hsf_demo`). The demo database is never reset by the navigation
 workflow.
 
+### Finance demo schema version 4
+
+The next authorized provisioning run applies the reviewed finance SQL and
+read functions to version 3, retaining existing records and idempotency keys.
+Keep a verified pre-upgrade checkpoint for rollback. Validation used an isolated
+version 3 database populated with synthetic postings and reversals. No persistent
+demo upgrade was performed during release acceptance.
+
 ## Role-based navigation
 
 - Navigation is derived on the server from the selected synthetic identity and
