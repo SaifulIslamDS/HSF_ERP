@@ -1,0 +1,21 @@
+[build]
+  command = "corepack pnpm exec turbo run build --filter=@hsf/api"
+  publish = "apps/api/public"
+
+[build.environment]
+  NODE_VERSION = "24.18.0"
+  PNPM_FLAGS = "--frozen-lockfile --config.node-linker=hoisted"
+
+[server]
+  path = "/api/v1/health"
+  region = "cmh"
+  size = "small"
+  includedFiles = [
+    "apps/api/package.json",
+    "apps/api/dist/modules/health/health.module.js",
+    "apps/api/dist/modules/health/health.controller.js"
+  ]
+
+[server.scale]
+  min = 0
+  max = 1
