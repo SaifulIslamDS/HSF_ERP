@@ -44,6 +44,14 @@ The original discovery register mixed durable decisions with volatile operationa
 | C-020 | Medical supervisors were using Google Forms for patient data during discovery.                                  | Dated current-state workflow reference; use only for migration/process analysis, not as a permanent architecture fact.                                                                                     |
 | C-021 | HSF uses pnpm for new JavaScript projects.                                                                      | Confirmed technical decision                                                                                                                                                                               |
 
+## Pre-pilot backup-encryption exception approved 13 December 2026
+
+The owner confirmed both `C:` and `D:` are unencrypted and accepted a temporary
+exception for the current schema-only pre-pilot dump only. Integrity and
+isolated restoration are already verified. Encryption is deferred until before
+institutional data onboarding and is not a current migration blocker.
+[ADR-0007](decisions/ADR-0007-pilot-backup-encryption-exception.md)
+
 ## COM technical pilot policy approved 25 November 2026
 
 HSF management approved Google-only admission with a private exact-email

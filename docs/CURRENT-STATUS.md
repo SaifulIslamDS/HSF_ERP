@@ -2,7 +2,7 @@
 
 **Current version:** `v0.1.6`  
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
-**Last updated:** 12 December 2026
+**Last updated:** 13 December 2026
 
 ## Hosted read-only pilot wiring — 12 December 2026
 
@@ -72,6 +72,121 @@ revoked session, unlinked subject, and re-disablement without a redeploy.
 whole relative import graph covered, all 12 bare imports declared with
 resolvable ESM entries, and Prisma/pg/workspace packages installed for their
 owners. The cluster and temporary storage were removed.
+
+### Hosted migration package prepared — 12 December 2026
+
+Backup `HSF_ERP_PrePilot_20261212.dump` matches the owner digest exactly
+(`D740E9FF…A32B12`, 389323 bytes). Isolated restore rehearsal
+(`scripts/hosted/restore-check.ps1`): **15 PASS / 0 FAIL** — platform schemas,
+empty `public`/`auth`/`storage`, all seven event triggers restored, and the
+`ensure_rls` trigger proven to force RLS on a new public table.
+
+The reviewed package (`infrastructure/hosted-migration/`) pins its scripts by
+SHA-256; the five R5 hashes are byte-identical to their accepted proposals.
+Local rehearsal of the full ordered apply plus rollback on a Supabase-shaped
+disposable cluster (`scripts/hosted/verify-package-local.mjs`):
+**30 PASS / 0 FAIL** on 12 December, then **38 PASS / 0 FAIL** after the
+13 December staged-order and default-ACL changes (below), including RLS neutralisation,
+client-role revocation, least-privilege `SET ROLE` denials, a `DISABLED`
+release, closed enrollment and audit preservation through rollback.
+
+`scripts/hosted/migrate-hosted.ps1` provides VerifyOnly, Preflight, Apply,
+SeedMasterData and Rollback modes with hash pinning, target identity checks,
+`ON_ERROR_STOP`, secure password entry, logging and an exact confirmation
+phrase; drift detection was proven to refuse a modified script (exit 2).
+Procedure and the post-migration hook/deny-state checks are in
+[HOSTED-MIGRATION-PACKAGE](codex/HOSTED-MIGRATION-PACKAGE.md). No hosted DDL,
+credential, deployment or activation was performed.
+
+### Hosted pilot execution day — Phase A — 13 December 2026
+
+The local preflight is complete; hosted reads and writes remain unauthorized.
+
+- **Working tree preserved.** The uncommitted 12 December package
+  (`docs/codex/HOSTED-MIGRATION-PACKAGE.md`, `infrastructure/hosted-migration/`,
+  `scripts/hosted/` and this file) is intact. No reset, discard or commit.
+- **Package integrity.** `build-migration-package.mjs` regenerated the same
+  hashes for all existing scripts; `-Mode VerifyOnly` passed **11/11 hashes**
+  plus the login/project binding. New scripts are pinned at
+  `06a-pilot-master-data` `38c19ee9…89b61` and
+  `00a-client-role-lockdown` `cacfe914…7389d`.
+- **Hosted Preflight accepted (owner-run).** 10/10 hashes, PostgreSQL 17.12,
+  database `postgres`, `session_user` `postgres`, 0 public tables, 0 HSF
+  routines, 0 HSF roles, release table absent, `ensure_rls` and
+  `rls_auto_enable()` present, Data API disabled, no hosted writes. It reported
+  **180 client default-ACL grants** and public schema USAGE for
+  `anon`/`authenticated`/`service_role`.
+- **Default ACL reconciliation.** `00a-client-role-lockdown.sql` now runs
+  before the baseline in the core and provisioning stages. It removes table,
+  sequence and function default privileges for objects created by the migration
+  owner, including the built-in function EXECUTE-to-PUBLIC default. Script 07
+  still revokes existing object grants. Public schema USAGE is retained because
+  it confers no object access and the Data API is disabled; the platform-wide
+  `ensure_rls` trigger and platform-owned objects are untouched.
+- **Ordering fix.** Script 07 needs approved master data that only exists after
+  scripts 01–06. The runner now supports `-Stage core` (00a + baseline + 01–06),
+  `-Mode SeedMasterData` (hash-pinned 06a, owner-supplied values) and
+  `-Stage provision` (00a + 07), with guards that refuse out-of-order execution.
+- **Preflight expanded.** It now reports live `pg_default_acl` detail and
+  client-role grant count, the `ensure_rls` trigger and function, `postgres`
+  role memberships, platform extensions and client schema usage.
+- **Backup.** Re-verified: 389,323 bytes and SHA-256 `D740E9FF…A32B12`. The
+  owner confirmed `C:` and `D:` are unencrypted and accepted a temporary
+  exception for this schema-only pre-pilot dump only; encryption is deferred
+  until before institutional data onboarding and is not a migration blocker
+  ([ADR-0007](decisions/ADR-0007-pilot-backup-encryption-exception.md)).
+- **TLS certificate.** Located the existing
+  `D:\MyProjects\DevTools\Supabase\prod-ca-2021.crt`: file SHA-256
+  `70072358…C2F3B7`, subject `CN=Supabase Root 2021 CA`, CA root, valid
+  2021-04-28 → 2031-04-26. The pooler presents
+  `*.pooler.supabase.com` → `Supabase Intermediate 2021 CA` → the pinned root;
+  the hostname matches. A libpq `sslmode=verify-full` probe reached password
+  authentication with a deliberately invalid password, proving certificate
+  verification and causing no SQL execution.
+- **Transaction fix (13 December).** The first authorized hosted core run
+  stopped at `00a-client-role-lockdown.sql`: the manifest marked it `psql -1`
+  wrapped while the script already carried `BEGIN`/`COMMIT`. The duplicate-BEGIN
+  WARNING was escalated by PowerShell's `$ErrorActionPreference='Stop'` stderr
+  handling. `00a` and `06a` are now marked as own-transaction scripts, and the
+  runner captures and logs psql stderr while stopping only on a non-zero exit or
+  `ON_ERROR_STOP`. Script hashes are unchanged; VerifyOnly is 11/11 and the
+  rehearsal is 38/0.
+- **Baseline attempt 2 (13 December).** `00a` applied successfully (5504 ms).
+  The baseline then reported failure after 12211 ms, but the hosted catalog
+  shows 13 public tables and 3 enums. The pinned baseline defines exactly
+  **13 tables, 3 enums, 12 indexes, 13 primary keys and 18 foreign keys**, so
+  the schema is complete and the reported failure was false. The cause was the
+  `Invoke-Script` return value: log lines plus the exit code produced
+  `System.Object[]`, which the caller treated as failure. The runner now writes
+  log lines with `Write-Host`, returns `[int]$exit`, and checks that all 13
+  baseline tables plus the 3 enums exist before a resume without
+  `-IncludeBaseline`. A local catalog run returns 13 tables with every expected
+  object present. Hosted catalog comparison is prepared; no hosted write was
+  made.
+- **Local rehearsal.** 38 PASS / 0 FAIL on a fresh disposable PostgreSQL 17.12
+  cluster, including simulated 180-grant client defaults and proof that no
+  client role can select, execute or use any core ERP table, function or
+  sequence; the temporary cluster was removed.
+
+No hosted DDL, role, release, enrollment, deployment or activation was
+performed in Phase A.
+
+### Hosted migration completed — 13 December 2026
+
+- Core, master-data and runtime-provisioning stages completed with **0
+  failures**; all **11 package hashes** passed. Hosted catalog: **23 public
+  tables**, **20 HSF routines**, `00a` ACL lockdown applied, `07` applied,
+  `FINAL release|enrollment=DISABLED|false`.
+- Tooling and documentation are ready for a local commit: staged migration
+  runner, hash-pinned sources, baseline catalog comparison, ACL lockdown,
+  master-data script and the [activation runbook](codex/HOSTED-PILOT-ACTIVATION-RUNBOOK.md).
+- The public Supabase root CA is bundled for both runtimes
+  (`infrastructure/certs/` and `apps/web/public/certs/`, SHA-256
+  `70072358…C2F3B7`); the API `includedFiles` carries it. Database URLs use
+  `sslmode=verify-full` with `NODE_EXTRA_CA_CERTS`.
+- Runtime passwords, hook installation, deny-only Google payload capture,
+  first-reader provisioning, Netlify variables, deployment and release
+  activation remain unauthorized and unperformed.
 
 ## Independent-review corrections — 12 December 2026
 

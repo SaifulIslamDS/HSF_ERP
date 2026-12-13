@@ -5,8 +5,11 @@ existing `hsferp` / `hsferp-api` Netlify projects and the existing `HSF_ERP`
 Supabase project. No finance mutation, no Student or Patient registry, no
 public signup, no password login.
 
-Nothing in this list has been executed. Every hosted change below needs the
-owner's explicit authorization.
+The database migration completed on 13 December 2026: `00a`, baseline, core,
+master data and runtime provisioning applied; release `DISABLED`; enrollment
+closed. The activation steps below remain pending. Every hosted change below
+needs the owner's explicit authorization. The executable details are in the
+[hosted pilot activation runbook](HOSTED-PILOT-ACTIVATION-RUNBOOK.md).
 
 ## 1. Server-only variable names
 
@@ -25,16 +28,19 @@ never reach a browser bundle) and in the approved private roster source.
 | `HSF_SUPABASE_PUBLISHABLE_KEY`   | web + API runtime  | Modern publishable key (`sb_publishable_…`), not a secret     |
 | `HSF_COM_SESSION_PROOF_KEY`      | web + API runtime  | 32 random bytes, unpadded base64url, one key per environment  |
 | `HSF_ALLOWED_GOOGLE_EMAILS`      | web + API runtime  | Private CSV roster, lowercase, exact addresses                |
-| `HSF_COM_ORGANIZATION_ID`        | web + API runtime  | Approved organization UUID                                    |
-| `HSF_COM_UNIT_ID`                | web + API runtime  | Approved COM operational-unit UUID                            |
-| `HSF_COM_LOCATION_ID`            | web + API runtime  | Approved Head Office location UUID                            |
+| `HSF_COM_ORGANIZATION_ID`        | web + API runtime  | `fe856c0b-519b-55ec-81fc-3bf59d2905c5` (HSF)                  |
+| `HSF_COM_UNIT_ID`                | web + API runtime  | `91698d2f-cfcc-5430-9217-fe6a84160ce0` (COM)                  |
+| `HSF_COM_LOCATION_ID`            | web + API runtime  | `9eeed7b1-3a7c-5386-bd06-dbded9e67cc7` (Head Office/HO)       |
 | `HSF_COM_WEB_DATABASE_URL`       | web runtime only   | TLS URL for the restricted web login (flow + roster only)     |
 | `HSF_COM_API_DATABASE_URL`       | API runtime only   | TLS URL for the restricted API login (grant, session, audit)  |
 | `HSF_COM_MIGRATION_DATABASE_URL` | migration job only | Direct TLS owner URL, never present in a runtime context      |
+| `NODE_EXTRA_CA_CERTS`            | web + API runtime  | Bundled public Supabase root CA path                          |
 
-Both runtime database URLs must carry `sslmode=verify-full` and, where the CA
-bundle is required, `sslrootcert=<path>`; the driver reads that file from the
-connection string, so no separate CA variable is used.
+Both runtime database URLs carry `sslmode=verify-full`; the bundled public CA is
+trusted through `NODE_EXTRA_CA_CERTS`, so no per-URL `sslrootcert` path is used.
+The web copy is `apps/web/public/certs/supabase-prod-ca-2021.crt`; the API copy
+is `infrastructure/certs/supabase-prod-ca-2021.crt` and is in the API
+`includedFiles`. Never fall back to `sslmode=require`.
 
 ## 2. Order of owner actions
 
@@ -47,26 +53,31 @@ connection string, so no separate CA variable is used.
    URI exactly the Supabase callback shown on the provider page
    (`https://<project-ref>.supabase.co/auth/v1/callback`); no wildcards;
    scopes `openid email profile`; test users limited to the approved roster.
-   Signups **ON** with the Before User Created hook as the only admission path,
-   every non-Google provider and password login off, roster control disabled
-   until acceptance. See
+   Keep the Supabase signup toggle **OFF** until the deny-only Before User
+   Created hook is installed and one deny-only Google payload is verified, then
+   the owner authorizes a controlled enrollment window. Every non-Google
+   provider and password login stays off; roster control stays disabled until
+   acceptance. See
    [enrollment and API access](PILOT-ENROLLMENT-AND-API-ACCESS-DECISION.md).
-3. **Database change window.** Approve target and history, take the encrypted
-   backup, apply R5 scripts 1–5, then
-   [delta 6](COM-PILOT-RELEASE-MIGRATION-PROPOSAL.md) steps 1 and 2. Release
-   stays `DISABLED`.
-4. **Roles and grants.** Create `hsf_com_pilot_api` and `hsf_com_pilot_web`
-   (distinct logins), apply the R5 function grants plus the three columns in
-   delta 6, then write `com_environment_bindings`, the `DISABLED` release row,
-   identities, grants and the private roster.
-5. **Deploy.** Merge the authorized commit to `main`, let both Netlify
-   projects build, confirm the API entry registers the pilot module and
-   `GET /api/v1/health` still returns 200. Set `hsferp-api` production
-   visibility to public (previews stay private) so the frontend can reach it.
-6. **Set the variables** on both projects, redeploy, and confirm
-   `/auth/com/start` answers 503 (not 404) while the release is disabled.
-7. **Enable.** Flip the release to `PILOT_APPROVED` with `activated_at` and
-   `activated_by_id`, then run acceptance with the first reader.
+3. **Database change window — complete 13 December.** The backup, baseline,
+   R5/pilot scripts, ACL lockdown, master data and runtime provisioning applied.
+   Release stays `DISABLED`.
+4. **Roles and grants — complete.** `hsf_com_pilot_api` and `hsf_com_pilot_web`
+   exist with split grants; `com_environment_bindings`, the `DISABLED` release,
+   master scope and the empty roster are in place. Runtime passwords and reader
+   identities/grants remain pending.
+5. **Variables.** Set every server-only variable and the CA path on both
+   projects. Values never enter Git, chat, logs or a browser bundle.
+6. **Deploy.** After owner approval, merge the authorized commit to `main` and
+   let both Netlify projects build; confirm the API entry registers the pilot
+   module and `GET /api/v1/health` returns 200. Set `hsferp-api` production
+   visibility to public only after explicit owner approval and verification of
+   the exposed route boundary; previews stay private. Confirm
+   `/auth/com/start` answers 503 (not 404) and the disabled release denies.
+7. **Enrollment and activation.** Install and verify the deny-only hook, admit
+   the first reader through the approved controlled window, run the provisioner,
+   then flip the release to `PILOT_APPROVED` with `activated_at` and
+   `activated_by_id`, run acceptance, and return it to `DISABLED`.
 
 The temporary preview PIN can stay as it is. While the pilot configuration
 validates, only `/sign-in`, `/dashboard` and `/auth/com/*` bypass the PIN; every
@@ -86,8 +97,11 @@ other route keeps it. No `HSF_ERP_ACCESS_GATE_ENABLED` change is required.
 
 ## 4. Earliest safe path
 
-Steps 1–2 are owner-only and can run today. Step 3 needs the approved change
-window; steps 5–6 need an authorized commit and deploy; step 7 is the go/no-go
-after the first acceptance run. If any of steps 1–4 is incomplete, the release
-stays `DISABLED` and `/auth/com/*` keeps returning 404 because
-`HSF_ERP_INSTITUTIONAL_AUTH` is absent.
+The database steps are complete. Next: set both runtime passwords; install the
+deny-only hook grant and capture one real Google payload; approve the admission
+logic; set the Netlify variables and bundled CA; deploy after owner approval;
+verify health and denial while the release is `DISABLED`; then authorize the
+first-reader roster/enrollment window and run the provisioning transaction.
+Release activation is last. Until the switch is enabled, `/auth/com/*` returns
+404 because `HSF_ERP_INSTITUTIONAL_AUTH` is absent; with the switch enabled and
+the release disabled, it fails closed.

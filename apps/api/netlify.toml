@@ -12,6 +12,7 @@
   size = "small"
   includedFiles = [
     "apps/api/package.json",
+    "infrastructure/certs/supabase-prod-ca-2021.crt",
     "apps/api/dist/modules/health/health.module.js",
     "apps/api/dist/modules/health/health.controller.js",
     "apps/api/dist/hosted/**",

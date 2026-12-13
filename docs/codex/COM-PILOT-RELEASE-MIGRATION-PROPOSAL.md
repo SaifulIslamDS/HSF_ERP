@@ -1,7 +1,8 @@
 # Hosted pilot release delta (proposal 6)
 
-**Status** Unapplied. This is the only schema change the 15 December 2026
-read-only pilot adds to the five reviewed R5 scripts. It grants no new
+**Status** Applied on 13 December 2026 as part of the hosted migration package;
+the release remains `DISABLED`. This was the only schema change the 15 December
+2026 read-only pilot added to the five reviewed R5 scripts. It grants no new
 functional capability: it lets the existing COM profile release row name the
 approved staging environment instead of the synthetic `ISOLATED_TEST` one.
 Apply only under a separately approved hosted change window.
