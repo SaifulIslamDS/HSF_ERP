@@ -28,7 +28,14 @@ it("releases only the institutional routes from the preview PIN", () => {
   vi.stubEnv("NODE_ENV", "production");
   for (const [name, value] of Object.entries(pilot)) vi.stubEnv(name, value);
 
-  for (const pathname of ["/auth/com/start", "/auth/com/profile", "/sign-in", "/dashboard"]) {
+  for (const pathname of [
+    "/auth/com/start",
+    "/auth/com/callback",
+    "/auth/com/profile",
+    "/auth/com/logout",
+    "/sign-in",
+    "/dashboard",
+  ]) {
     const response = proxy(request(pathname));
     expect(response.headers.get("location"), pathname).toBeNull();
     expect(response.headers.get("x-middleware-next"), pathname).toBe("1");

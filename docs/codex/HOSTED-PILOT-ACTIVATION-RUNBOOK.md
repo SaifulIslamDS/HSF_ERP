@@ -126,114 +126,105 @@ Expected: web `can_read_grants=false`, `can_read_roster=true`; API
 `can_read_release=true`, `can_read_audit=false`, `can_issue=true`; both
 `ssl_is_used=true`. Do not proceed if any differs.
 
-## 3. Supabase Before User Created hook
+## 3. Supabase Before User Created hook — two-stage enrollment
 
-The migration created `hsf_auth_private.com_before_user_created(jsonb)` but did
-not grant it to the Auth service. Run this once, with owner authorization:
+Hosted evidence at 22:59:31 BDT: `google=t identities=0 subject=f verified=f`.
+The Supabase contract confirms the pre-creation payload carries `identities: []`
+and supplies `email` plus server-managed `app_metadata`; it does not guarantee a
+provider identity before insertion. The hook must therefore not require
+identities and must not trust `user_metadata`.
 
-```sql
-GRANT USAGE ON SCHEMA hsf_auth_private TO supabase_auth_admin;
-GRANT EXECUTE ON FUNCTION hsf_auth_private.com_before_user_created(jsonb)
-  TO supabase_auth_admin;
-REVOKE ALL ON FUNCTION hsf_auth_private.com_before_user_created(jsonb)
-  FROM PUBLIC, anon, authenticated, service_role;
+**Stage 1 (pre-creation).** Hash-pinned correction `08` admits an account only
+when the payload is a non-anonymous Google provider context
+(`app_metadata.provider = 'google'`, `providers = ["google"]`), the email is
+well-formed, the roster control is enabled, and the exact lowercase email is in
+the private roster. It returns `{}` or the 403 denial. It creates no ERP user,
+identity, role, grant, session or release access.
+
+**Stage 2 (post-creation).** Before any ERP provisioning, require
+`auth.users.email_confirmed_at`, exactly one `auth.identities` row with
+`provider = 'google'`, matching email, `email_verified = true` and a stable
+non-empty `sub`. The provisioning SQL below enforces this and derives the Google
+subject from `auth.identities`, not from a supplied variable.
+
+Keep the existing diagnostic capture hook deny-only until the owner approves
+this design. After approval, apply the correction:
+
+```powershell
+.\scripts\hosted\migrate-hosted.ps1 -Mode ApplyCorrection `
+  -SslRootCert 'D:\MyProjects\DevTools\Supabase\prod-ca-2021.crt'
 ```
 
-Do **not** install the admission hook yet. First capture one real, deny-only
-Google payload. With `com_roster_control.enabled = false`, run this temporary
-capture hook (owner-authorized write):
+Confirmation phrase: `APPLYCORRECTION pphowjtlaoojobpnnjit`. The delta hash is
+`ec8f723cd07631ae`; it preserves `DISABLED|false`. Then in Supabase
+**Authentication → Hooks → Before User Created**, change the hook from
+`hsf_auth_private.com_before_user_created_capture` to
+`hsf_auth_private.com_before_user_created` and save. Remove the capture
+function/table only after the owner has the required diagnostic evidence.
 
-```sql
-BEGIN;
-CREATE TABLE IF NOT EXISTS hsf_auth_private.com_hook_capture (
-  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  captured_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  event jsonb NOT NULL
-);
-REVOKE ALL ON hsf_auth_private.com_hook_capture
-  FROM PUBLIC, anon, authenticated, service_role;
-CREATE OR REPLACE FUNCTION hsf_auth_private.com_before_user_created_capture(event jsonb)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp AS $fn$
-BEGIN
-  INSERT INTO hsf_auth_private.com_hook_capture(event) VALUES (event);
-  RETURN '{"error":{"http_code":403,"message":"Account creation is restricted"}}'::jsonb;
-END;
-$fn$;
-REVOKE ALL ON FUNCTION hsf_auth_private.com_before_user_created_capture(jsonb)
-  FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION hsf_auth_private.com_before_user_created_capture(jsonb)
-  TO supabase_auth_admin;
-COMMIT;
-```
-
-Dashboard: **Authentication → Hooks → Before User Created** → select
-`hsf_auth_private.com_before_user_created_capture` and save. Keep the roster
-control disabled. The Supabase internal signup toggle may need to be enabled
-for the provider attempt to reach the hook; enable it only for this
-owner-authorized deny-only window, because the hook denies every request. The
-ERP still has no registration surface.
-
-Attempt one unapproved Google sign-in. Then inspect the payload shape without
-printing values:
-
-```sql
-select id, captured_at,
-  event #>> '{user,email}' is not null as has_email,
-  event #> '{user,is_anonymous}' as is_anonymous,
-  event #>> '{user,app_metadata,provider}' as provider,
-  jsonb_typeof(event #> '{user,identities}') as identities_type,
-  coalesce(jsonb_array_length(event #> '{user,identities}'), 0) as identities_length,
-  (event #> '{user,identities,0,identity_data}') ? 'sub' as identity_has_sub,
-  (event #> '{user,identities,0,identity_data}') ? 'email_verified' as identity_has_email_verified,
-  (event #> '{user,user_metadata}') ? 'sub' as metadata_has_sub
-from hsf_auth_private.com_hook_capture
-order by id desc limit 1;
-
-select count(*) from auth.users;
-```
-
-Require `auth.users = 0` and `identity_has_sub = true` with
-`identity_has_email_verified = true` before allowing admission. The current
-admission hook intentionally denies an empty identity list. If the real payload
-has `identities_length = 0`, stop: do not weaken provider verification and do
-not trust `user_metadata`. A separate pre-verification design needs owner
-approval. After capture, remove the dashboard hook, then drop the capture
-function and table (owner-authorized), and install the real
-`hsf_auth_private.com_before_user_created` hook only after the payload is
-approved.
+The existing capture hook remains selected until this switch. Do not enable the
+roster or the Supabase signup toggle until the correction is approved and the
+first-reader window is explicitly authorized.
 
 ## 4. First approved reader provisioning
 
-Preconditions: the hook admitted the reader, `auth.users` contains exactly that
-reader, `auth.identities` has `provider = 'google'` with a Google `sub` and
-`email_verified = true`, and the email is in the private roster and
-`HSF_ALLOWED_GOOGLE_EMAILS`.
+Preconditions: the corrected hook admitted the reader, `auth.users` contains
+exactly that reader, and the email is in the private roster and
+`HSF_ALLOWED_GOOGLE_EMAILS`. The provisioning transaction verifies the
+provider-owned Google identity and derives the Google subject; never link by
+email.
 
-Read-only identity check (owner runs; use the approved address):
-
-```sql
-select u.id as auth_user_id, u.email, u.email_confirmed_at is not null as email_confirmed,
-       i.provider, i.identity_data->>'sub' as google_subject,
-       i.identity_data->>'email_verified' as google_email_verified
-from auth.users u
-join auth.identities i on i.user_id = u.id
-where lower(u.email) = lower(:'reader_email') and i.provider = 'google';
-```
-
-The runtime `external_identities` lookup uses the **Supabase JWT issuer and
-subject**, not the Google issuer. Bind the auth user id for runtime access and
-record the verified Google subject as a second provider identity row. Never
-link by email. One transaction, with psql variables:
+One transaction, with psql variables `auth_user_id`, `reader_email`,
+`reader_name`, `hsf_org`, `hsf_unit`, `hsf_location` and
+`hsf_supabase_issuer` (`https://pphowjtlaoojobpnnjit.supabase.co/auth/v1`):
 
 ```sql
 BEGIN;
 SET LOCAL search_path = public, pg_catalog;
 
+CREATE TEMP TABLE hsf_reader_input ON COMMIT DROP AS
+SELECT
+  :'auth_user_id'::uuid AS auth_user_id,
+  lower(:'reader_email') AS reader_email,
+  :'reader_name' AS reader_name,
+  :'hsf_org'::uuid AS org,
+  :'hsf_unit'::uuid AS unit,
+  :'hsf_location'::uuid AS location,
+  :'hsf_supabase_issuer' AS supabase_issuer,
+  (SELECT i.identity_data->>'sub'
+     FROM auth.identities i
+     JOIN auth.users u ON u.id = i.user_id
+    WHERE u.id = :'auth_user_id'::uuid
+      AND i.provider = 'google'
+      AND lower(i.identity_data->>'email') = lower(:'reader_email')
+      AND (i.identity_data->>'email_verified')::boolean IS TRUE
+      AND u.email_confirmed_at IS NOT NULL
+      AND coalesce(i.identity_data->>'sub', '') <> ''
+    LIMIT 1) AS google_subject;
+
+DO $guard$
+DECLARE
+  v_count integer;
+BEGIN
+  SELECT count(*) INTO v_count
+  FROM auth.identities i
+  JOIN auth.users u ON u.id = i.user_id
+  JOIN hsf_reader_input r ON r.auth_user_id = u.id
+  WHERE i.provider = 'google'
+    AND lower(i.identity_data->>'email') = r.reader_email
+    AND (i.identity_data->>'email_verified')::boolean IS TRUE
+    AND u.email_confirmed_at IS NOT NULL
+    AND coalesce(i.identity_data->>'sub', '') <> '';
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'STOP: verified Google identity is not available for this reader';
+  END IF;
+END
+$guard$;
+
 INSERT INTO users (id, organization_id, email, display_name, preferred_language,
                    two_factor_enabled, status, updated_at)
-VALUES (:'auth_user_id'::uuid, :'hsf_org'::uuid, lower(:'reader_email'),
-        :'reader_name', 'en', true, 'ACTIVE', CURRENT_TIMESTAMP);
+SELECT auth_user_id, org, reader_email, reader_name, 'en', true, 'ACTIVE', CURRENT_TIMESTAMP
+FROM hsf_reader_input;
 
 INSERT INTO permissions (id, code, module, action, description)
 VALUES (gen_random_uuid(), 'administration.organization.view',
@@ -242,56 +233,56 @@ ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO roles (id, organization_id, code, name, description,
                    is_system_role, status, updated_at)
-VALUES (gen_random_uuid(), :'hsf_org'::uuid, 'COM_PILOT_READER',
-        'COM Pilot Reader', 'Read-only COM Head Office reader', false, 'ACTIVE', CURRENT_TIMESTAMP)
+SELECT gen_random_uuid(), org, 'COM_PILOT_READER', 'COM Pilot Reader',
+       'Read-only COM Head Office reader', false, 'ACTIVE', CURRENT_TIMESTAMP
+FROM hsf_reader_input
 ON CONFLICT (organization_id, code) DO NOTHING;
 
 INSERT INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id FROM roles r
-JOIN permissions p ON p.code = 'administration.organization.view'
-WHERE r.organization_id = :'hsf_org'::uuid AND r.code = 'COM_PILOT_READER'
+SELECT role.id, permission.id
+FROM hsf_reader_input r
+JOIN roles role ON role.organization_id = r.org AND role.code = 'COM_PILOT_READER'
+JOIN permissions permission ON permission.code = 'administration.organization.view'
 ON CONFLICT DO NOTHING;
 
 INSERT INTO user_roles (user_id, role_id, valid_from)
-SELECT :'auth_user_id'::uuid, r.id, CURRENT_TIMESTAMP
-FROM roles r
-WHERE r.organization_id = :'hsf_org'::uuid AND r.code = 'COM_PILOT_READER';
+SELECT r.auth_user_id, role.id, CURRENT_TIMESTAMP
+FROM hsf_reader_input r
+JOIN roles role ON role.organization_id = r.org AND role.code = 'COM_PILOT_READER';
 
 INSERT INTO external_identities (id, issuer, subject, organization_id, user_id)
-VALUES
-  (gen_random_uuid(), :'hsf_supabase_issuer', :'auth_user_id',
-   :'hsf_org'::uuid, :'auth_user_id'::uuid),
-  (gen_random_uuid(), 'https://accounts.google.com', :'google_subject',
-   :'hsf_org'::uuid, :'auth_user_id'::uuid);
+SELECT gen_random_uuid(), r.supabase_issuer, r.auth_user_id::text, r.org, r.auth_user_id
+FROM hsf_reader_input r
+UNION ALL
+SELECT gen_random_uuid(), 'https://accounts.google.com', r.google_subject, r.org, r.auth_user_id
+FROM hsf_reader_input r;
 
 INSERT INTO com_profile_grants
   (id, organization_id, user_id, role_id, unit_id, location_id, status, valid_from)
-SELECT gen_random_uuid(), :'hsf_org'::uuid, :'auth_user_id'::uuid, r.id,
-       :'hsf_unit'::uuid, :'hsf_location'::uuid, 'ACTIVE', CURRENT_TIMESTAMP
-FROM roles r
-WHERE r.organization_id = :'hsf_org'::uuid AND r.code = 'COM_PILOT_READER';
+SELECT gen_random_uuid(), r.org, r.auth_user_id, role.id, r.unit, r.location,
+       'ACTIVE', CURRENT_TIMESTAMP
+FROM hsf_reader_input r
+JOIN roles role ON role.organization_id = r.org AND role.code = 'COM_PILOT_READER';
 
 INSERT INTO hsf_auth_private.com_google_roster (email)
-VALUES (lower(:'reader_email')) ON CONFLICT DO NOTHING;
+SELECT reader_email FROM hsf_reader_input ON CONFLICT DO NOTHING;
 
 INSERT INTO audit_events
   (id, organization_id, user_id, entity_type, entity_id, action, after_data, created_at)
-VALUES (gen_random_uuid(), :'hsf_org'::uuid, NULL, 'user', :'auth_user_id'::uuid,
-        'pilot.reader.provisioned',
-        jsonb_build_object('role_code','COM_PILOT_READER','google_subject', :'google_subject',
-                           'identity_provider','google'), CURRENT_TIMESTAMP);
+SELECT gen_random_uuid(), r.org, NULL, 'user', r.auth_user_id,
+       'pilot.reader.provisioned',
+       jsonb_build_object('role_code', 'COM_PILOT_READER',
+                          'google_subject', r.google_subject,
+                          'identity_provider', 'google'),
+       CURRENT_TIMESTAMP
+FROM hsf_reader_input r;
 COMMIT;
 ```
 
-Variables: `auth_user_id` = `auth.users.id`; `google_subject` =
-`auth.identities.identity_data->>'sub'`; `hsf_supabase_issuer` =
-`https://pphowjtlaoojobpnnjit.supabase.co/auth/v1`; `hsf_org`, `hsf_unit`,
-`hsf_location` are the approved UUIDs. Use an owner-approved `reader_name`.
-The two `external_identities` rows bind the runtime Supabase subject and the
-verified Google subject to the same ERP user. The table is immutable; do not
-update or delete either row.
-
-Roster control may be enabled only for the owner-authorized enrollment window:
+The two `external_identities` rows bind the runtime Supabase subject (auth user
+id) and the verified Google subject to the same ERP user. The table is
+immutable; do not update or delete either row. Roster control may be enabled
+only for the owner-authorized enrollment window:
 
 ```sql
 UPDATE hsf_auth_private.com_roster_control SET enabled = true WHERE singleton;
@@ -363,13 +354,11 @@ function bundle before changing the URL; do not fall back to `sslmode=require`.
 ## 6. Shortest safe activation sequence
 
 1. Commit locally (no push). Set both runtime passwords and verify both logins.
-2. Install the hook grant and deny-only capture hook; run one Google probe;
-   confirm `auth.users = 0` and inspect the payload shape. Keep public signup
-   effectively closed; any Supabase toggle change is an owner-authorized
-   deny-only window.
-3. Approve the admission logic. If identities are empty, stop and approve a
-   separate pre-verification design; do not weaken the hook. Install the real
-   hook and remove the capture objects.
+2. Keep the existing deny-only capture hook selected. The 22:59:31 BDT probe
+   already established `identities=0`; do not enable signup or roster control.
+3. Owner approves the two-stage design, applies `-Mode ApplyCorrection`, switches
+   the dashboard hook to `hsf_auth_private.com_before_user_created`, and removes
+   the capture objects. Keep roster control disabled.
 4. Set the Netlify variables and CA paths. Push only after owner approval.
 5. Deploy both projects. Keep `hsferp-api` previews private; change production
    visibility only after the exposed boundary is verified.
@@ -386,6 +375,6 @@ function bundle before changing the URL; do not fall back to `sslmode=require`.
 10. Verify durable logout, committed audit, and that no roster address, token,
     code or cookie reached logs or the browser bundle.
 
-Keep public registration unavailable until the deny-only hook is installed and
+Keep public registration unavailable until the corrected hook is installed and
 controlled enrollment is explicitly authorized. No release activation, API
 visibility change or additional hosted write occurs without the owner.

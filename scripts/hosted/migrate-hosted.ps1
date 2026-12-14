@@ -10,6 +10,7 @@
                    or script 07 only (-Stage provision).
     SeedMasterData Insert the owner-approved organization, COM unit, Head Office
                    location and mapping between the core and provision stages.
+    ApplyCorrection Apply the hash-pinned two-stage Google enrollment hook delta.
     Rollback       Disable and remove the pilot boundary.
 
   Safety:
@@ -50,7 +51,7 @@
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('VerifyOnly', 'Preflight', 'Apply', 'SeedMasterData', 'Rollback')]
+  [ValidateSet('VerifyOnly', 'Preflight', 'Apply', 'SeedMasterData', 'ApplyCorrection', 'Rollback')]
   [string]$Mode = 'VerifyOnly',
   [ValidateSet('core', 'provision')]
   [string]$Stage = 'core',
@@ -266,6 +267,7 @@ select (
 )::text
 "@
     $corePresent = Get-Text $plainPassword "select (to_regclass('public.com_profile_releases') is not null and to_regclass('hsf_auth_private.com_roster_control') is not null)::text"
+    $correctionReady = Get-Text $plainPassword "select (to_regprocedure('hsf_auth_private.com_before_user_created(jsonb)') is not null and to_regclass('hsf_auth_private.com_roster_control') is not null)::text"
 
     if ($Mode -eq 'Apply') {
       if ($IncludeBaseline -and [int]$publicTables -ne 0) { throw 'refusing baseline apply: public schema is not empty' }
@@ -283,6 +285,12 @@ select (
         if (-not ($OrganizationId -and $UnitId -and $LocationId)) {
           throw 'OrganizationId, UnitId and LocationId are required for the provisioning stage'
         }
+      }
+    }
+    if ($Mode -eq 'ApplyCorrection') {
+      if ($IncludeBaseline) { throw '-IncludeBaseline is not valid for the enrollment correction' }
+      if ($correctionReady -ne 'true') {
+        throw 'pilot core and runtime provisioning must be applied before the enrollment correction'
       }
     }
     if ($Mode -eq 'SeedMasterData') {
@@ -309,6 +317,7 @@ select (
     $selected = @($manifest.scripts | Where-Object {
       if ($Mode -eq 'Rollback') { $_.phase -eq 'rollback' }
       elseif ($Mode -eq 'SeedMasterData') { $_.phase -eq 'master' }
+      elseif ($Mode -eq 'ApplyCorrection') { $_.phase -eq 'correction' }
       elseif ($Stage -eq 'core') {
         $_.phase -eq 'pre' -or
           ($_.phase -eq 'pilot' -and $_.file -ne '07-runtime-provisioning.sql') -or
@@ -337,6 +346,13 @@ select (
     elseif ($Mode -eq 'Apply') {
       if ($finalState -eq 'DISABLED|false') { Ok 'release DISABLED and enrollment closed after migration' }
       else { Fail "unexpected post-migration state $finalState" }
+    }
+    if ($Mode -eq 'ApplyCorrection') {
+      $marker = Get-Text $plainPassword "select (position('pre-creation-v2' in pg_get_functiondef(to_regprocedure('hsf_auth_private.com_before_user_created(jsonb)'))) > 0)::text"
+      if ($marker -eq 'true') { Ok 'two-stage pre-creation hook installed' }
+      else { Fail 'pre-creation hook marker is missing after correction' }
+      if ($finalState -eq 'DISABLED|false') { Ok 'release DISABLED and enrollment closed after correction' }
+      else { Fail "unexpected post-correction state $finalState" }
     }
     if ($Mode -eq 'SeedMasterData') {
       $scope = Get-Text $plainPassword "select count(*) from operational_unit_locations where organization_id='$OrganizationId' and unit_id='$UnitId' and location_id='$LocationId' and status='ACTIVE'"

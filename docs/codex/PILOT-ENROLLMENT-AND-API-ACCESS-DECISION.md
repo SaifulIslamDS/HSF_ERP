@@ -1,5 +1,12 @@
 # Pilot enrollment and API access decisions
 
+**Correction 14 December 2026:** The empty pre-creation identity list is the
+normal hosted payload, not a denial condition. The approved two-stage correction
+admits by exact private roster and server-managed Google provider context, then
+verifies `auth.identities` (email, `email_verified`, stable `sub`) after creation
+before ERP provisioning. See the
+[activation runbook](HOSTED-PILOT-ACTIVATION-RUNBOOK.md).
+
 Two owner-level configuration questions must be settled before the 15 December
 2026 read-only pilot can accept its first reader. Both are resolved here. No
 hosted setting was changed.

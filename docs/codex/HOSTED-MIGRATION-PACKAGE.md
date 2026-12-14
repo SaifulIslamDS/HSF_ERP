@@ -78,34 +78,40 @@ The runner refuses to start when any script hash differs from `manifest.json`,
 when the login name does not carry the project reference, when the server is not
 17.12, when `session_user` is not `postgres`, when the baseline is requested on a
 non-empty `public` schema, when `-Stage provision` runs before scripts 01–06,
-when master data is missing or blank, or when the confirmation phrase does not
-match. Every script runs with `ON_ERROR_STOP=1`. The baseline is wrapped in a
-single transaction; `00a` and `06a` carry their own `BEGIN`/`COMMIT` and are not
+when `-Mode ApplyCorrection` runs before the core/provisioning stages, when
+master data is missing or blank, or when the confirmation phrase does not match.
+Every script runs with `ON_ERROR_STOP=1`. The baseline is wrapped in a single
+transaction; `00a`, `06a` and `08` carry their own `BEGIN`/`COMMIT` and are not
 wrapped by `psql -1`. psql warnings and notices are logged; only a non-zero exit
 code or `ON_ERROR_STOP` failure stops the run. Output is logged to
 `artifacts/hosted-migration-logs/`.
 
 ## 2. Ordered, hash-verified scripts
 
-| #   | File                              | SHA-256 (prefix)   | Transaction      |
-| --- | --------------------------------- | ------------------ | ---------------- |
-| 1   | `00a-client-role-lockdown.sql`    | `cacfe914ec4d5500` | own BEGIN/COMMIT |
-| 2   | `00-baseline-public-schema.sql`   | `8757c4a8c811e0d6` | wrapped          |
-| 3   | `01-com-profile.sql`              | `fe2c1e6379f5b9f4` | own BEGIN/COMMIT |
-| 4   | `02-erp-session.sql`              | `a44225a1515e7a0b` | own BEGIN/COMMIT |
-| 5   | `03-com-environment-and-flow.sql` | `bcd5bee21e24cdbc` | own BEGIN/COMMIT |
-| 6   | `04-google-enrollment.sql`        | `fe65cdf45072e312` | own BEGIN/COMMIT |
-| 7   | `05-pilot-release-state.sql`      | `af38719291f6df62` | own BEGIN/COMMIT |
-| 8   | `06-pilot-release-check.sql`      | `73b884d744f100c4` | own BEGIN/COMMIT |
-| 9   | `06a-pilot-master-data.sql`       | `38c19ee9ec7b9d2b` | own BEGIN/COMMIT |
-| 10  | `07-runtime-provisioning.sql`     | `7101889d6ccabb5d` | own BEGIN/COMMIT |
-| 11  | `90-rollback-pilot.sql`           | `878b31da5b05d7e2` | own BEGIN/COMMIT |
+| #   | File                                  | SHA-256 (prefix)   | Transaction      |
+| --- | ------------------------------------- | ------------------ | ---------------- |
+| 1   | `00a-client-role-lockdown.sql`        | `cacfe914ec4d5500` | own BEGIN/COMMIT |
+| 2   | `00-baseline-public-schema.sql`       | `8757c4a8c811e0d6` | wrapped          |
+| 3   | `01-com-profile.sql`                  | `fe2c1e6379f5b9f4` | own BEGIN/COMMIT |
+| 4   | `02-erp-session.sql`                  | `a44225a1515e7a0b` | own BEGIN/COMMIT |
+| 5   | `03-com-environment-and-flow.sql`     | `bcd5bee21e24cdbc` | own BEGIN/COMMIT |
+| 6   | `04-google-enrollment.sql`            | `fe65cdf45072e312` | own BEGIN/COMMIT |
+| 7   | `05-pilot-release-state.sql`          | `af38719291f6df62` | own BEGIN/COMMIT |
+| 8   | `06-pilot-release-check.sql`          | `73b884d744f100c4` | own BEGIN/COMMIT |
+| 9   | `06a-pilot-master-data.sql`           | `38c19ee9ec7b9d2b` | own BEGIN/COMMIT |
+| 10  | `07-runtime-provisioning.sql`         | `7101889d6ccabb5d` | own BEGIN/COMMIT |
+| 11  | `08-google-enrollment-correction.sql` | `ec8f723cd07631ae` | own BEGIN/COMMIT |
+| 12  | `90-rollback-pilot.sql`               | `878b31da5b05d7e2` | own BEGIN/COMMIT |
 
 Scripts `01`–`05` reproduce the accepted R5 hashes exactly. Scripts `06` and
 `07` add the `PILOT_APPROVED` state and restrict it to
 `STAGING`/`PRODUCTION`. `06a` is the only data script and accepts every
 institutional value from the owner. `00a` removes client-role default
-privileges for objects the migration owner creates.
+privileges for objects the migration owner creates. `08` is the owner-approved
+two-stage Google enrollment correction; it is applied only with
+`-Mode ApplyCorrection` after the core and provisioning stages. Its targeted
+disposable-PostgreSQL test is **13 PASS / 0 FAIL**
+(`scripts/hosted/verify-enrollment-correction.mjs`).
 
 ## 3. Owner preconditions before script 10 (07)
 
@@ -180,6 +186,11 @@ REVOKE ALL ON FUNCTION hsf_auth_private.com_before_user_created(jsonb)
   FROM PUBLIC, anon, authenticated, service_role;
 ```
 
+The original hook requires a provider identity, but the hosted contract supplies
+`identities: []` before creation. Apply the owner-approved
+`08-google-enrollment-correction.sql` with `-Mode ApplyCorrection` to install the
+two-stage admission: pre-creation exact roster + Google provider context;
+post-creation `auth.identities` subject/email verification before provisioning.
 Then in the Supabase dashboard: Auth → Hooks → **Before User Created** →
 `hsf_auth_private.com_before_user_created`, and keep the roster control row
 `enabled = false` until acceptance. Add the approved addresses to

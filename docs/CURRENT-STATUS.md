@@ -188,6 +188,30 @@ performed in Phase A.
   first-reader provisioning, Netlify variables, deployment and release
   activation remain unauthorized and unperformed.
 
+### Google enrollment correction prepared — 14 December 2026
+
+- Hosted evidence at 22:59:31 BDT: `google=t identities=0 subject=f verified=f`.
+  The Before User Created hook runs before `auth.identities` exists, so the
+  original hook correctly denied every first-time Google user.
+- Prepared hash-pinned `08-google-enrollment-correction.sql` (`ec8f723c…7236`):
+  stage 1 admits only a non-anonymous Google provider context whose exact
+  lowercase `user.email` is in the private roster, using server-managed
+  `app_metadata` and ignoring `user_metadata`; stage 2 requires
+  `auth.users.email_confirmed_at` plus one Google `auth.identities` row with
+  matching email, `email_verified=true` and a stable `sub` before ERP
+  provisioning. The hook grants no ERP identity, role, grant or release access.
+- Targeted disposable-PostgreSQL test
+  (`scripts/hosted/verify-enrollment-correction.mjs`): **13 PASS / 0 FAIL**,
+  covering empty identities allowed, non-Google/mixed providers denied,
+  non-roster/anonymous/malformed/roster-closed denied, user_metadata spoof
+  denied, and post-creation subject verification. Package VerifyOnly: **12/12**.
+- The correction is prepared but not applied. The existing diagnostic capture
+  hook stays deny-only; signup remains OFF and the release `DISABLED`.
+- The production sign-in page offers Google only; `proxy.ts` releases
+  `/sign-in`, `/dashboard` and `/auth/com/*` (start, callback, profile, logout)
+  from the preview PIN only when the full pilot contract validates. The updated
+  `proxy.test.ts` proves `/finance/workbench` and the blueprint remain gated.
+
 ## Independent-review corrections — 12 December 2026
 
 The initial independent review identified seven findings. The changes below

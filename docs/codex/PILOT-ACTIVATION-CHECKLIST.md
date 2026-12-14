@@ -74,10 +74,14 @@ is `infrastructure/certs/supabase-prod-ca-2021.crt` and is in the API
    visibility to public only after explicit owner approval and verification of
    the exposed route boundary; previews stay private. Confirm
    `/auth/com/start` answers 503 (not 404) and the disabled release denies.
-7. **Enrollment and activation.** Install and verify the deny-only hook, admit
-   the first reader through the approved controlled window, run the provisioner,
-   then flip the release to `PILOT_APPROVED` with `activated_at` and
-   `activated_by_id`, run acceptance, and return it to `DISABLED`.
+7. **Enrollment and activation.** Keep the diagnostic capture hook deny-only
+   until the owner approves the two-stage correction. Apply
+   `-Mode ApplyCorrection`, switch the dashboard hook to
+   `hsf_auth_private.com_before_user_created`, and remove the capture objects.
+   Admit the first reader through the authorized roster window, run the
+   provisioner (which verifies `auth.identities`), then flip the release to
+   `PILOT_APPROVED` with `activated_at` and `activated_by_id`, run acceptance,
+   and return it to `DISABLED`.
 
 The temporary preview PIN can stay as it is. While the pilot configuration
 validates, only `/sign-in`, `/dashboard` and `/auth/com/*` bypass the PIN; every

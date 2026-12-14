@@ -1,5 +1,12 @@
 # Proposed controlled Google enrollment
 
+**Correction 14 December 2026:** Hosted evidence shows the pre-creation payload
+has `identities: []`. The identity requirement in the original hook below is
+superseded by `08-google-enrollment-correction.sql`: stage 1 admits by exact
+private roster and server-managed Google provider context; stage 2 verifies the
+provider-owned identity after creation before ERP provisioning. See the
+[activation runbook](HOSTED-PILOT-ACTIVATION-RUNBOOK.md).
+
 The Supabase Before User Created event supplies `metadata` and `user`.
 The documented user fields include `email`, `app_metadata`, `identities`
 and `is_anonymous`. The hook returns an empty object to allow creation or

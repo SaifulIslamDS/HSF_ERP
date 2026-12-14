@@ -156,6 +156,13 @@ const scripts = [
     sql: authored("runtime-provisioning.sql.md"),
   },
   {
+    file: "08-google-enrollment-correction.sql",
+    description: "Two-stage Google enrollment: roster/provider pre-creation admission",
+    transaction: false,
+    phase: "correction",
+    sql: authored("google-enrollment-correction.sql.md"),
+  },
+  {
     file: "90-rollback-pilot.sql",
     description: "Disables and removes the pilot boundary without deleting audit",
     transaction: false,
