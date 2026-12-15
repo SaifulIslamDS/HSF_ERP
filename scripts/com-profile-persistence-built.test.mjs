@@ -606,15 +606,6 @@ test("compiled local Google admission and profile guard use the compiled Prisma 
                 }
               : null,
         },
-        comProfileRelease: {
-          findUnique: async () => ({
-            state: releaseApproved ? "TEST_APPROVED" : "DISABLED",
-            unitId: unit,
-            locationId: location,
-            activatedAt: new Date(0),
-            activatedById: actor,
-          }),
-        },
         $executeRaw: async (query, ...values) => {
           if (query[0].includes("INSERT")) {
             if (failAuditInsert) throw new Error("synthetic audit insert failure");
@@ -623,8 +614,23 @@ test("compiled local Google admission and profile guard use the compiled Prisma 
           return 1;
         },
         $queryRaw: async (query, ...values) => {
-          if (!sessionsAvailable) throw new Error("synthetic session-store outage");
           const operation = query[0];
+          if (operation.includes(`FROM "com_profile_releases"`)) {
+            const [environment, organizationId, requestedRoute] = values;
+            assert.equal(environment, "ISOLATED_TEST");
+            assert.equal(organizationId, org);
+            assert.equal(requestedRoute, route);
+            return [
+              {
+                state: releaseApproved ? "TEST_APPROVED" : "DISABLED",
+                unit_id: unit,
+                location_id: location,
+                activated_at: new Date(0),
+                activated_by_id: actor,
+              },
+            ];
+          }
+          if (!sessionsAvailable) throw new Error("synthetic session-store outage");
           if (operation.includes("hsf_issue_erp_session")) {
             const [, issuedBy, person, id, organization, flow, proofAt] = values;
             const fresh = () => Number(proofAt) > now - 15_000 && Number(proofAt) <= now + 1000;
