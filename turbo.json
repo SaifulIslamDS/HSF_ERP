@@ -28,6 +28,22 @@
       "dependsOn": ["^build"],
       "outputs": ["coverage/**"]
     },
+    "@hsf/database#lint": {
+      "dependsOn": ["^lint", "^build", "build"],
+      "outputs": []
+    },
+    "@hsf/database#typecheck": {
+      "dependsOn": ["^typecheck", "^build", "build"],
+      "outputs": []
+    },
+    "@hsf/database#test": {
+      "dependsOn": ["^build", "build"],
+      "outputs": ["coverage/**"]
+    },
+    "@hsf/database#test:run": {
+      "dependsOn": ["^build", "build"],
+      "outputs": ["coverage/**"]
+    },
     "clean": {
       "cache": false
     },
