@@ -64,13 +64,15 @@ assert.ok(contract.auditable_events.includes("authorization_denied"));
 assert.ok(contract.decision_order.includes("location_scope"));
 assert.ok(contract.decision_order.includes("delegation_authority_and_separation_of_duties"));
 // Approved navigation and sign-in changes in 54d4af6 replace the public blueprint shell.
-// Keep the original baseline intact and verify each replacement byte for byte.
+// The hosted read-only COM pilot in b3ec8a1 redirects /dashboard to the released profile
+// route when enabled. Keep the original baseline intact and verify each replacement byte
+// for byte.
 const navigationPins = new Map(
   Object.entries({
     "apps/web/src/app/(portal)/[...slug]/page.tsx":
       "de9dd5780ebc50ff43b4f589f7575c6371f3525e060cc58c73d41d9a7a768795",
     "apps/web/src/app/dashboard/page.tsx":
-      "1f83b344652fbcbe4fc031446d5f757becadea944a6677624e78dbdbd88b3e81",
+      "4f33a2ab90c93d4a9ed8dd47dbba47bd54155e63222efa215dddf3c97799c527",
     "apps/web/src/app/field-gateway/dashboard/page.tsx":
       "5cceaf673dda536e19536acb222f8b64f5ddeef738f5ed4ecbd39c4088dc1e34",
     "apps/web/src/app/globals.css":
