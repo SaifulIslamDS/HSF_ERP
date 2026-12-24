@@ -9,6 +9,7 @@ import {
   createPreviewSessionToken,
   isPreviewSessionValid,
   isPreviewGateConfigured,
+  isPreviewGateEnabled,
   isSubmittedPinValid,
   safeReturnTo,
   isPreviewSigningSecretConfigured,
@@ -73,5 +74,21 @@ test("session configuration is bounded", () => {
   setup();
   process.env.HSF_ERP_ACCESS_SESSION_HOURS = "200";
   assert.equal(getPreviewSessionHours(), 24);
+  reset();
+});
+test("production is Google-only and never enables the preview PIN gate", () => {
+  reset();
+  setup();
+  process.env.NODE_ENV = "production";
+  process.env.HSF_ERP_ACCESS_GATE_ENABLED = "true";
+  assert.equal(isPreviewGateEnabled(), false);
+  reset();
+});
+test("non-production preview context keeps the PIN gate available", () => {
+  reset();
+  setup();
+  process.env.NODE_ENV = "development";
+  process.env.HSF_ERP_ACCESS_GATE_ENABLED = "true";
+  assert.equal(isPreviewGateEnabled(), true);
   reset();
 });

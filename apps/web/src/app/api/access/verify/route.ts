@@ -28,6 +28,10 @@ const MAX_FAILED_ATTEMPTS = 5;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const LOCKOUT_MS = 15 * 60 * 1000;
 
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
+}
+
 function clientKey(request: NextRequest): string {
   return (
     request.headers.get("x-nf-client-connection-ip") ||
@@ -71,6 +75,13 @@ function accessUrl(request: NextRequest, error: "invalid" | "format" | "rate", r
 }
 
 export async function POST(request: NextRequest) {
+  if (isProductionRuntime()) {
+    return new NextResponse(null, {
+      status: 404,
+      headers: { "Cache-Control": PREVIEW_NO_STORE },
+    });
+  }
+
   const formData = await request.formData();
   const rawPin = formData.get("pin");
   const rawReturnTo = formData.get("returnTo");
@@ -111,7 +122,7 @@ export async function POST(request: NextRequest) {
     name: PREVIEW_ACCESS_COOKIE,
     value: token,
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: isProductionRuntime(),
     sameSite: "lax",
     path: "/",
     maxAge: maxAgeSeconds,

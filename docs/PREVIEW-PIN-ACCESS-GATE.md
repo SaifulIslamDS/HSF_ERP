@@ -8,6 +8,13 @@
 The PIN gate is a temporary outer access layer for the current HSF ERP UI.
 It does not replace Supabase authentication, HSF user accounts, RBAC, project/location scope, or database authorization.
 
+**Production is Google-only.** Since 24 December 2026 the PIN gate is retained
+only for isolated non-production development and preview contexts
+(`NODE_ENV !== "production"`). In production, `/` and `/access` redirect to
+`/sign-in`, `/api/access/verify` and `/api/access/logout` return 404, and
+preview-session cookies are never honoured. See
+[ADR-0008](decisions/ADR-0008-google-only-production-sign-in.md).
+
 ## Request flow
 
 ```text
@@ -109,7 +116,7 @@ Production user authentication must use the approved Supabase Auth + HSF authori
 
 ## Local development
 
-When no PIN is configured, development mode does not force the gate unless `HSF_ERP_ACCESS_GATE_ENABLED=true` is explicitly set.
+When no PIN is configured, development mode does not force the gate unless `HSF_ERP_ACCESS_GATE_ENABLED=true` is explicitly set. Production builds ignore the preview gate and PIN entirely.
 
 To test locally:
 

@@ -425,6 +425,7 @@ it("completes a bound Google PKCE and MFA flow across independent web handlers e
   keep(direct);
   const signedOut = await first(input("/auth/com/logout", "POST"));
   expect(signedOut.status).toBe(303);
+  expect(signedOut.headers.get("location")).toBe(origins.webOrigin + "/sign-in");
   expect(signedOut.cookies.get(delivered.name)?.maxAge).toBe(0);
   keep(signedOut);
   expect((await second(input("/dashboard"))).status).toBe(401);

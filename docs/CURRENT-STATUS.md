@@ -4,6 +4,41 @@
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
 **Last updated:** 24 December 2026
 
+## Google-only production sign-in — 24 December 2026
+
+Owner-approved requirement: Google Sign-in is the only production login
+interface for HSF ERP. See [ADR-0008](decisions/ADR-0008-google-only-production-sign-in.md).
+
+- **Production entry.** `apps/web/src/proxy.ts` redirects `/` and `/access`
+  (including any `returnTo`) directly to `/sign-in`. The legacy six-digit PIN
+  page is no longer the production entry and arbitrary return destinations are
+  never trusted.
+- **PIN removal in production.** `/api/access/verify` and
+  `/api/access/logout` return 404 in production, and an existing signed preview
+  cookie never authorizes production routes. `isPreviewGateEnabled()` is
+  unconditionally false in production, even when `HSF_ERP_ACCESS_GATE_ENABLED`
+  or a PIN is configured.
+- **OAuth entry preserved.** `/sign-in` keeps the approved HSF-branded
+  Google-only page; `/auth/com/*` start, callback, MFA, activity, profile and
+  logout routes remain reachable. Authenticated requests continue to route to
+  `/dashboard` → `/auth/com/profile`.
+- **Protected routes.** Signed-out requests to protected pages redirect to
+  `/sign-in`; APIs return 401 (503 when institutional configuration is
+  missing). Missing configuration shows the safe unavailable state on
+  `/sign-in` and never falls back to the PIN, demo data or unauthenticated
+  access. Unreleased modules remain 404 in production.
+- **Logout.** `/auth/com/logout` keeps server-side revocation and now returns
+  directly to `/sign-in`.
+- **Preview isolation preserved.** The temporary preview PIN remains available
+  only in isolated non-production development and preview contexts
+  (`NODE_ENV !== "production"`). Hosted Google handlers already ignore the
+  preview cookie.
+- **Unchanged controls.** The exact verified Gmail allowlist, Google provider
+  identity, mandatory MFA/AAL2, server-side RBAC, project/location scope,
+  audit-before-data, session expiry, durable logout and API proof requirements
+  are unchanged. No allowlist, provider, Netlify visibility, database or
+  production record was modified.
+
 ## Netlify backend build configuration — 24 December 2026
 
 `prisma generate` no longer requires `DATABASE_URL`. The backend build failed

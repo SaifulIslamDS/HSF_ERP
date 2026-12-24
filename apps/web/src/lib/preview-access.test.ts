@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPreviewSessionToken,
   getPreviewIdleMinutes,
   getPreviewSessionHours,
   isPreviewGateConfigured,
+  isPreviewGateEnabled,
   isPreviewSessionValid,
   isPreviewSigningSecretConfigured,
   isSubmittedPinValid,
@@ -13,6 +14,7 @@ import {
 const ORIGINAL_ENV = { ...process.env };
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   process.env = { ...ORIGINAL_ENV };
 });
 
@@ -42,6 +44,29 @@ describe("preview duration configuration", () => {
 
     expect(getPreviewSessionHours()).toBe(hours);
     expect(getPreviewIdleMinutes()).toBe(minutes);
+  });
+});
+
+describe("preview gate runtime scope", () => {
+  it("is disabled unconditionally in production, even when explicitly enabled", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    process.env.HSF_ERP_ACCESS_GATE_ENABLED = "true";
+    process.env.HSF_ERP_ACCESS_PIN = "654321";
+    expect(isPreviewGateEnabled()).toBe(false);
+
+    delete process.env.HSF_ERP_ACCESS_GATE_ENABLED;
+    expect(isPreviewGateEnabled()).toBe(false);
+  });
+
+  it("remains available in isolated non-production development and test contexts", () => {
+    vi.stubEnv("NODE_ENV", "test");
+    process.env.HSF_ERP_ACCESS_GATE_ENABLED = "true";
+    expect(isPreviewGateEnabled()).toBe(true);
+
+    vi.stubEnv("NODE_ENV", "development");
+    delete process.env.HSF_ERP_ACCESS_GATE_ENABLED;
+    process.env.HSF_ERP_ACCESS_PIN = "654321";
+    expect(isPreviewGateEnabled()).toBe(true);
   });
 });
 

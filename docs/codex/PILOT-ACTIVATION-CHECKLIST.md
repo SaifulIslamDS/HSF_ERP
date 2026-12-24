@@ -83,9 +83,10 @@ is `infrastructure/certs/supabase-prod-ca-2021.crt` and is in the API
    `PILOT_APPROVED` with `activated_at` and `activated_by_id`, run acceptance,
    and return it to `DISABLED`.
 
-The temporary preview PIN can stay as it is. While the pilot configuration
-validates, only `/sign-in`, `/dashboard` and `/auth/com/*` bypass the PIN; every
-other route keeps it. No `HSF_ERP_ACCESS_GATE_ENABLED` change is required.
+Production is Google-only. `/` and `/access` redirect to `/sign-in`, the legacy
+PIN endpoints return 404, and preview PIN cookies never authorize production
+access; the preview PIN remains available only outside production builds.
+`HSF_ERP_ACCESS_GATE_ENABLED` is not required in production.
 
 ## 3. Acceptance before real use
 

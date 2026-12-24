@@ -16,13 +16,17 @@ function explicitGateSetting(): string {
 }
 
 export function isPreviewGateEnabled(): boolean {
+  // Production is Google-only. The legacy preview PIN is retained only for
+  // isolated non-production development and preview contexts.
+  if (process.env.NODE_ENV === "production") return false;
+
   const explicit = explicitGateSetting();
   if (["0", "false", "off", "no"].includes(explicit)) return false;
   if (["1", "true", "on", "yes"].includes(explicit)) return true;
 
-  // Fail closed in production, but do not force local contributors to configure
-  // the preview gate unless they explicitly enable it or provide a PIN.
-  return process.env.NODE_ENV === "production" || accessPin().length > 0;
+  // Do not force local contributors to configure the preview gate unless they
+  // explicitly enable it or provide a PIN.
+  return accessPin().length > 0;
 }
 
 function configuredSigningSecret(): string {

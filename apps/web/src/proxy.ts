@@ -11,6 +11,25 @@ import {
 } from "./lib/preview-access";
 
 const ACCESS_API_PATHS = new Set(["/api/access/verify", "/api/access/logout"]);
+const INSTITUTIONAL_COMPLETION_PREFIX = "__Host-hsf-erp-completion";
+
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
+}
+
+/**
+ * The institutional browser completion credential is an opaque 256-bit value.
+ * The proxy only uses its presence to route to the page or handler that
+ * performs the full environment, session, grant and release verification.
+ */
+function hasInstitutionalCompletion(request: NextRequest): boolean {
+  return request.cookies
+    .getAll()
+    .some(
+      ({ name, value }) =>
+        name.startsWith(INSTITUTIONAL_COMPLETION_PREFIX) && /^[A-Za-z0-9_-]{43}$/.test(value),
+    );
+}
 
 /**
  * The institutional pilot authenticates with Google and mandatory MFA, so its
@@ -37,6 +56,10 @@ function withoutStorage(response: NextResponse): NextResponse {
   return response;
 }
 
+function redirectTo(pathname: string, request: NextRequest): NextResponse {
+  return withoutStorage(NextResponse.redirect(createPublicUrl(pathname, request)));
+}
+
 function accessRedirect(request: NextRequest): NextResponse {
   const requestedPath = `${request.nextUrl.pathname}${request.nextUrl.search}`;
 
@@ -44,15 +67,68 @@ function accessRedirect(request: NextRequest): NextResponse {
 
   url.searchParams.set("returnTo", safeReturnTo(requestedPath));
 
-  return NextResponse.redirect(url);
+  return withoutStorage(NextResponse.redirect(url));
 }
 
-export function proxy(request: NextRequest) {
+/**
+ * Production entry: Google sign-in is the only login interface.
+ *
+ * The legacy PIN, its signed cookie and its verification/logout endpoints are
+ * never honoured here. Missing institutional configuration fails closed to the
+ * service-unavailable sign-in page instead of falling back to the PIN, demo
+ * data or unauthenticated application access.
+ */
+function productionProxy(request: NextRequest): NextResponse {
   const { pathname } = request.nextUrl;
 
-  if (isPublicAsset(pathname) || pathname === "/api/health") {
-    return NextResponse.next();
+  if (pathname === "/access" || pathname.startsWith("/access/")) {
+    return redirectTo("/sign-in", request);
   }
+
+  if (pathname === "/api/access" || pathname.startsWith("/api/access/")) {
+    return withoutStorage(new NextResponse(null, { status: 404 }));
+  }
+
+  if (pathname === "/sign-in" || pathname.startsWith("/auth/com/")) {
+    return withoutStorage(NextResponse.next());
+  }
+
+  const configured = isInstitutionalSignInConfigured();
+
+  if (pathname === "/") {
+    const destination =
+      configured && hasInstitutionalCompletion(request) ? "/dashboard" : "/sign-in";
+    return redirectTo(destination, request);
+  }
+
+  if (!configured) {
+    if (pathname.startsWith("/api/")) {
+      return withoutStorage(
+        NextResponse.json({ error: "HSF ERP sign-in is unavailable." }, { status: 503 }),
+      );
+    }
+    return redirectTo("/sign-in", request);
+  }
+
+  if (hasInstitutionalCompletion(request)) {
+    return withoutStorage(NextResponse.next());
+  }
+
+  if (pathname.startsWith("/api/")) {
+    return withoutStorage(
+      NextResponse.json({ error: "HSF ERP sign-in is required." }, { status: 401 }),
+    );
+  }
+
+  return redirectTo("/sign-in", request);
+}
+
+/**
+ * Isolated non-production development and preview context. The temporary
+ * preview PIN gate is preserved only outside production builds.
+ */
+function previewProxy(request: NextRequest): NextResponse {
+  const { pathname } = request.nextUrl;
 
   if (ACCESS_API_PATHS.has(pathname)) return withoutStorage(NextResponse.next());
 
@@ -84,7 +160,17 @@ export function proxy(request: NextRequest) {
     );
   }
 
-  return withoutStorage(accessRedirect(request));
+  return accessRedirect(request);
+}
+
+export function proxy(request: NextRequest) {
+  const { pathname } = request.nextUrl;
+
+  if (isPublicAsset(pathname) || pathname === "/api/health") {
+    return NextResponse.next();
+  }
+
+  return isProductionRuntime() ? productionProxy(request) : previewProxy(request);
 }
 
 export const config = {

@@ -406,7 +406,7 @@ export function createLocalComWebHandler(
             if (result !== 204) return reject(result);
             if (flowId) legacyPending?.delete(flowId);
             await access.logout(request);
-            return redirect(web + (integration ? "/" : comProfilePath));
+            return redirect(web + (integration ? "/sign-in" : comProfilePath));
           }
 
           if (path === comCallbackPath) {
@@ -613,7 +613,7 @@ export function createLocalComWebHandler(
       if (integration && path === logoutPath) expireCookie(response, completionCookie);
       if (path === logoutPath && response.status === 303) {
         const signedOut = clearComSession(
-          redirect(web + (integration ? "/" : comProfilePath)),
+          redirect(web + (integration ? "/sign-in" : comProfilePath)),
           request,
           sessionCookie,
           scopedPending,
