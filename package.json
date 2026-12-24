@@ -15,6 +15,7 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:run": "turbo run test:run",
+    "test:prisma-config": "node --test scripts/prisma-config.test.mjs",
     "test:netlify-api": "node --test scripts/netlify-api-health.test.mjs",
     "test:artifacts": "node --test scripts/production-artifacts.test.mjs",
     "format": "prettier --write .",

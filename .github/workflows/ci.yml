@@ -13,8 +13,6 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      DATABASE_URL: postgresql://placeholder:placeholder@localhost:5432/placeholder
 
     steps:
       - name: Checkout
@@ -44,12 +42,13 @@ jobs:
           node --experimental-strip-types --test scripts/preview-access-smoke.test.mjs
 
       - name: Prisma format and validate
-        env:
-          DATABASE_URL: postgresql://placeholder:placeholder@localhost:5432/placeholder
         run: |
           pnpm db:format
           pnpm db:validate
           pnpm db:generate
+
+      - name: Verify credential-free Prisma generation
+        run: pnpm test:prisma-config
 
       - name: Formatting
         run: pnpm format:check

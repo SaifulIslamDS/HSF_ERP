@@ -2,7 +2,35 @@
 
 **Current version:** `v0.1.6`  
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
-**Last updated:** 13 December 2026
+**Last updated:** 24 December 2026
+
+## Netlify backend build configuration — 24 December 2026
+
+`prisma generate` no longer requires `DATABASE_URL`. The backend build failed
+because `packages/database/prisma.config.ts` resolved `env("DATABASE_URL")`
+eagerly; the Netlify environment supplies `HSF_COM_API_DATABASE_URL` but not
+`DATABASE_URL`. The config now supplies the datasource URL only when
+`DATABASE_URL` is configured. Prisma 7.8 treats the datasource as optional for
+generation and still requires it for migrations and introspection.
+
+- **Preserved validation.** Runtime client initialization still throws without
+  `DATABASE_URL`; the hosted web and API compositions still require their own
+  database variables. `prisma migrate status` and `prisma db pull` fail closed
+  without datasource configuration; `prisma validate` and generation succeed.
+- **Validation evidence.** Clean `--force` builds of `@hsf/api` and `@hsf/web`,
+  lint, typecheck, tests, repository checks, Netlify API health, production
+  artifacts, package inclusion, compiled COM persistence and preview HTTP all
+  passed without a database connection. `scripts/prisma-config.test.mjs` adds
+  regression coverage, and CI no longer injects a placeholder `DATABASE_URL`.
+- **Certificate warning.** The Netlify Server runtime sets
+  `NODE_EXTRA_CA_CERTS` to a `/var/task/...` path that is absent during build.
+  Node ignores the extra certificates for build-time TLS. The bundled CA is
+  included for runtime use, and runtime TLS was not re-tested here. No
+  certificate or TLS configuration changed.
+- **Super Admin variable.** `HSF_SUPER_ADMIN_EMAIL` is not referenced anywhere
+  in the repository and grants no privileges.
+
+No deployment, migration, hosted setting change or commit was performed.
 
 ## Hosted read-only pilot wiring — 12 December 2026
 

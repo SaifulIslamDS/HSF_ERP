@@ -30,7 +30,11 @@ Publish directory:   blank in the UI
 Functions directory: blank
 ```
 
-Turbo builds the auth and database workspace exports before Next.js. The frontend build uses a credential-free loopback placeholder for Prisma generation and requires no database connection. The committed configuration runs
+Turbo builds the auth and database workspace exports before Next.js. Prisma
+Client generation and the frontend build require no database connection or
+`DATABASE_URL`. The committed frontend configuration still supplies a
+credential-free loopback placeholder for historical compatibility; the API
+build no longer needs one. The frontend configuration runs
 
 ```text
 corepack pnpm exec turbo run build --filter=@hsf/web
@@ -80,10 +84,10 @@ Functional milestones will document their own required environment variables bef
 
 ## Local pre-deployment validation
 
-Run with Node 24.18.0 and pnpm 11.10.0:
+Run with Node 24.18.0 and pnpm 11.10.0. `DATABASE_URL` is not required for
+generation or builds; database-dependent commands still require it.
 
 ```powershell
-$env:DATABASE_URL = "postgresql://127.0.0.1:1/unused"
 pnpm install --frozen-lockfile
 pnpm verify:structure
 pnpm verify:sensitive
