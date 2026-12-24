@@ -1,4 +1,8 @@
 import type { NextRequest } from "next/server";
+import {
+  classifyAuthStartConfigError,
+  logAuthStartFailure,
+} from "@/lib/auth-start-diagnostics.server";
 import { hostedComHandler } from "@/lib/hosted-com.server";
 
 export const dynamic = "force-dynamic";
@@ -10,13 +14,20 @@ const unavailable = () =>
   });
 
 async function handle(request: NextRequest): Promise<Response> {
+  const isStartPost = request.method === "POST" && request.nextUrl.pathname === "/auth/com/start";
   let handler: ReturnType<typeof hostedComHandler>;
   try {
     handler = hostedComHandler();
-  } catch {
+  } catch (error) {
+    logAuthStartFailure("AUTH_START_CONFIG", classifyAuthStartConfigError(error));
     return unavailable();
   }
-  if (!handler) return new Response(null, { status: 404 });
+  if (!handler) {
+    if (isStartPost) {
+      logAuthStartFailure("AUTH_START_CONFIG", "institutional_auth_disabled");
+    }
+    return new Response(null, { status: 404 });
+  }
   return handler(request);
 }
 

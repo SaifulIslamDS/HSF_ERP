@@ -36,6 +36,14 @@ import {
   isPreviewGateEnabled,
   isPreviewSessionValid,
 } from "./preview-access";
+import {
+  classifyFlowStoreFailure,
+  classifyRosterStageFailure,
+  classifyUnexpectedStartFailure,
+  logAuthStartFailure,
+  logAuthStartSuccess,
+  validateStartCallbackLocation,
+} from "./auth-start-diagnostics.server";
 import { erpEntryLoading, renderErpEntry, type ErpEntryState } from "./erp-entry";
 
 const startPath = "/auth/com/start";
@@ -354,12 +362,22 @@ export function createLocalComWebHandler(
       };
     }
 
+    let startFailureLogged = false;
     try {
       if (integration && ["/", startPath].includes(path)) {
-        await synchronizedGoogleRoster(
-          process.env.HSF_ALLOWED_GOOGLE_EMAILS,
-          integration.readEnrollmentRoster,
-        );
+        try {
+          await synchronizedGoogleRoster(
+            process.env.HSF_ALLOWED_GOOGLE_EMAILS,
+            integration.readEnrollmentRoster,
+          );
+        } catch (error) {
+          if (path === startPath) {
+            const failure = classifyRosterStageFailure(error);
+            logAuthStartFailure(failure.diagnostic, failure.classification);
+            startFailureLogged = true;
+          }
+          throw error;
+        }
         if (path === "/") return request.method === "GET" ? entry("sign-in", 200) : reject(405);
       }
       const response = await withNextComRequest(
@@ -369,34 +387,37 @@ export function createLocalComWebHandler(
           if (path === startPath) {
             const response = await access.startGoogle(request);
             if (!integration || response.status !== 303) return response;
-            const location = response.headers.get("location");
-            if (!location) return reject(503);
-            const supplied = new URL(location).searchParams.getAll("redirect_to");
-            if (supplied.length !== 1 || !supplied[0]) return reject(503);
-            const destination = new URL(supplied[0]);
-            const ids = destination.searchParams.getAll("sb_flow_id");
-            const id = ids[0];
-            if (
-              destination.origin + destination.pathname !== callback ||
-              destination.username ||
-              destination.password ||
-              destination.hash ||
-              destination.searchParams.size !== 1 ||
-              ids.length !== 1 ||
-              !id ||
-              !/^[A-Za-z0-9_-]{8,64}$/.test(id)
-            )
+            const validation = validateStartCallbackLocation(
+              response.headers.get("location"),
+              callback,
+            );
+            if (!validation.ok) {
+              logAuthStartFailure("AUTH_START_CALLBACK_VALIDATION", validation.classification);
+              startFailureLogged = true;
               return reject(503);
+            }
+            const id = validation.flowId;
             const browserId = browser && uuid.test(browser) ? browser : randomUUID();
-            if (
-              !(await integration.flowStore.create({
+            let created: boolean;
+            try {
+              created = await integration.flowStore.create({
                 ...flowKey(callbackFlowId(id), "callback", browserId),
                 expiresAt: Date.now() + flowLifetimeMs,
                 identity: null,
-              }))
-            )
+              });
+            } catch (error) {
+              const failure = classifyFlowStoreFailure(error);
+              logAuthStartFailure(failure.diagnostic, failure.classification);
+              startFailureLogged = true;
+              throw error;
+            }
+            if (!created) {
+              logAuthStartFailure("AUTH_START_FLOW_CREATE", "flow_rejected");
+              startFailureLogged = true;
               return reject(503);
+            }
             if (browserId !== browser) nextBrowser = browserId;
+            logAuthStartSuccess();
             return response;
           }
           if (path === logoutPath) {
@@ -635,7 +656,11 @@ export function createLocalComWebHandler(
         return entry("denied", 401);
       if (integration && response.status === 503) return entry("unavailable", 503);
       return response;
-    } catch {
+    } catch (error) {
+      if (path === startPath && !startFailureLogged) {
+        const failure = classifyUnexpectedStartFailure(error);
+        logAuthStartFailure(failure.diagnostic, failure.classification);
+      }
       const failure = integration ? entry("unavailable", 503) : reject(503);
       if (integration && path === logoutPath) expireCookie(failure, completionCookie);
       return failure;

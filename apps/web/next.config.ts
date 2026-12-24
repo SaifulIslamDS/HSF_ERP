@@ -10,6 +10,11 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   // The institutional pilot reads PostgreSQL from the server runtime only.
   serverExternalPackages: ["@prisma/client", "@prisma/adapter-pg", "pg"],
+  // Keep the bundled Supabase root CA in the server function trace so the
+  // documented NODE_EXTRA_CA_CERTS runtime path is present for verified TLS.
+  outputFileTracingIncludes: {
+    "/auth/com/**": ["./public/certs/supabase-prod-ca-2021.crt"],
+  },
   ...(localSyntheticDemo ? { distDir: ".next-demo" } : {}),
 };
 

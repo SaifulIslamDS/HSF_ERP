@@ -15,6 +15,7 @@ import {
   type CookieMethodsServer,
 } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { classifyProviderStartError, logAuthStartFailure } from "./auth-start-diagnostics.server";
 
 export const comProfilePath = "/administration/organization-profile";
 export const comCallbackPath = "/auth/com/callback";
@@ -83,21 +84,35 @@ export function createComAccess(
 
   return {
     async startGoogle(request: Request): Promise<Response> {
-      if (!sameOriginPost(request)) return reject(403);
+      if (!sameOriginPost(request)) {
+        logAuthStartFailure("AUTH_START_CALLBACK_VALIDATION", "request_origin_rejected");
+        return reject(403);
+      }
       try {
         const next = await provider.beginGoogle(web + comCallbackPath);
-        if (!next) return reject(503);
-        const url = new URL(next);
+        if (!next) {
+          logAuthStartFailure("AUTH_START_PROVIDER_URL", "provider_url_unavailable");
+          return reject(503);
+        }
+        let url: URL;
+        try {
+          url = new URL(next);
+        } catch {
+          logAuthStartFailure("AUTH_START_PROVIDER_URL", "provider_url_invalid");
+          return reject(503);
+        }
         if (
           url.origin !== supabase ||
           url.pathname !== "/auth/v1/authorize" ||
           url.username ||
           url.password
         ) {
+          logAuthStartFailure("AUTH_START_PROVIDER_URL", "provider_url_invalid");
           return reject(503);
         }
         return redirectTo(url.href);
-      } catch {
+      } catch (error) {
+        logAuthStartFailure("AUTH_START_PROVIDER_URL", classifyProviderStartError(error));
         return reject(503);
       }
     },

@@ -35,9 +35,9 @@ export function isHostedComEnabled(): boolean {
 }
 
 function database(): PrismaClient {
-  // TLS verification, including the CA bundle, is carried by the connection
-  // string (`sslmode=verify-full` and `sslrootcert`), so no file path is read
-  // here and the server bundle needs no filesystem access.
+  // TLS verification uses `sslmode=verify-full`; the CA is trusted through
+  // the runtime `NODE_EXTRA_CA_CERTS` bundle (or an explicit `sslrootcert`
+  // parameter), so no file path is read inside this module.
   const connectionString = process.env.HSF_COM_WEB_DATABASE_URL?.trim() ?? "";
   if (!connectionString) throw new Error("Institutional pilot database is not configured");
   return new PrismaClient({ adapter: new PrismaPg({ connectionString, max: 3 }) });

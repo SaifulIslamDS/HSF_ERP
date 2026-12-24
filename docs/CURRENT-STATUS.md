@@ -39,6 +39,30 @@ interface for HSF ERP. See [ADR-0008](decisions/ADR-0008-google-only-production-
   are unchanged. No allowlist, provider, Netlify visibility, database or
   production record was modified.
 
+## OAuth start diagnostics and certificate bundling — 24 December 2026
+
+- **Certificate trace fix.** The production Next build trace for
+  `/auth/com/[...action]` and `/auth/com/profile` did not include
+  `public/certs/supabase-prod-ca-2021.crt`, even though the documented runtime
+  TLS contract references `NODE_EXTRA_CA_CERTS=/var/task/public/certs/...`.
+  `apps/web/next.config.ts` now sets `outputFileTracingIncludes` for
+  `/auth/com/**`; both route traces contain the certificate.
+- **Safe server-only diagnostics.** A new
+  `apps/web/src/lib/auth-start-diagnostics.server.ts` emits structured
+  `AUTH_START_*` identifiers with allowlisted classifications only. Failures
+  use `console.error`; success uses `console.info` with `AUTH_START_SUCCESS`.
+  Raw exceptions, stack traces, addresses, hosts, connection strings, tokens,
+  cookies and OAuth URLs are never emitted. Browser-facing errors remain
+  unchanged.
+- **Stage coverage.** Every start failure path is classified: configuration,
+  database connection/TLS/permission, roster read/parse/mismatch, provider URL,
+  callback validation, flow creation and unexpected failures. Roster sync
+  failures now carry typed safe reasons in `@hsf/auth/com-integration`.
+- **Validation.** Web tests **87 PASS**, auth package tests **102 PASS**,
+  built auth/preview HTTP suite **7 PASS**, web lint/typecheck and production
+  web build passed. No hosted database, environment, visibility, signup,
+  release, commit, push or deployment change was made.
+
 ## Netlify backend build configuration — 24 December 2026
 
 `prisma generate` no longer requires `DATABASE_URL`. The backend build failed

@@ -19,19 +19,32 @@ export function comEnvironment(config: ComEnvironment) {
 
 export type ReadEnrollmentRoster = () => Promise<string | null>;
 
+export type GoogleRosterSyncReason =
+  "LOCAL_PARSE" | "DATABASE_PARSE" | "ROSTER_READ" | "ROSTER_MISMATCH";
+
+export class GoogleRosterSyncError extends Error {
+  readonly reason: GoogleRosterSyncReason;
+
+  constructor(reason: GoogleRosterSyncReason) {
+    super("COM enrollment roster unavailable");
+    this.name = "GoogleRosterSyncError";
+    this.reason = reason;
+  }
+}
+
 export async function synchronizedGoogleRoster(
   localValue: string | undefined,
   read: ReadEnrollmentRoster,
 ) {
   const local = parseGoogleEmailAllowlist(localValue);
-  const enrollment = parseGoogleEmailAllowlist((await read()) ?? undefined);
-  if (
-    !local ||
-    !enrollment ||
-    local.size !== enrollment.size ||
-    [...local].some((email) => !enrollment.has(email))
-  ) {
-    throw new Error("COM enrollment roster unavailable");
+  const remoteValue = await read();
+  const enrollment = parseGoogleEmailAllowlist(remoteValue ?? undefined);
+  if (!local) throw new GoogleRosterSyncError("LOCAL_PARSE");
+  if (!enrollment) {
+    throw new GoogleRosterSyncError(remoteValue === null ? "ROSTER_READ" : "DATABASE_PARSE");
+  }
+  if (local.size !== enrollment.size || [...local].some((email) => !enrollment.has(email))) {
+    throw new GoogleRosterSyncError("ROSTER_MISMATCH");
   }
   return local;
 }
