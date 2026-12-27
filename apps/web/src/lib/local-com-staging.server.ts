@@ -51,7 +51,16 @@ import {
   type ErpMfaEnrollment,
   type ErpMfaPending,
 } from "./erp-entry";
-import { logAuthMfaFailure } from "./auth-mfa-diagnostics.server";
+import { logAuthMfaRejection } from "./auth-mfa-diagnostics.server";
+import type {
+  AuthMfaFailureClassification,
+  AuthMfaOriginState,
+  AuthMfaPendingFlowState,
+  AuthMfaRejectionDetails,
+  AuthMfaSecFetchSite,
+  AuthMfaSessionAal,
+  AuthMfaStage,
+} from "./auth-mfa-diagnostics.server";
 
 const startPath = "/auth/com/start";
 const logoutPath = "/auth/com/logout";
@@ -64,6 +73,17 @@ const authHeaders = {
   "Cache-Control": "private, no-store, max-age=0",
   "Referrer-Policy": "no-referrer",
 };
+const formAuthHeaders = {
+  ...authHeaders,
+  "Referrer-Policy": "same-origin",
+};
+const formEntryStates = new Set<ErpEntryState>([
+  "sign-in",
+  "mfa",
+  "mfa-setup",
+  "mfa-pending",
+  "mfa-enroll",
+]);
 const secureCookie = { path: "/", httpOnly: true, secure: true, sameSite: "lax" } as const;
 const loadingHash = createHash("sha256").update(erpEntryLoading).digest("base64");
 
@@ -186,7 +206,7 @@ function entry(
   return new NextResponse(renderErpEntry(state, enrollment, pending), {
     status,
     headers: {
-      ...authHeaders,
+      ...(formEntryStates.has(state) ? formAuthHeaders : authHeaders),
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy":
         "default-src 'none'; style-src 'unsafe-inline'; " +
@@ -230,6 +250,99 @@ export function createLocalComWebHandler(
   }
   if (!config.supabasePublishableKey.startsWith("sb_publishable_")) {
     throw new Error("Local COM requires a Supabase publishable key");
+  }
+
+  function originState(origin: string | null): AuthMfaOriginState {
+    if (origin === null) return "missing";
+    if (origin === "null") return "null";
+    if (origin === web) return "same_origin";
+    try {
+      const parsed = new URL(origin);
+      return parsed.origin === origin ? "cross_origin" : "invalid";
+    } catch {
+      return "invalid";
+    }
+  }
+
+  function secFetchSiteState(value: string | null): AuthMfaSecFetchSite {
+    if (value === null) return "missing";
+    return ["same-origin", "same-site", "cross-site", "none"].includes(value)
+      ? (value as AuthMfaSecFetchSite)
+      : "other";
+  }
+
+  function requestRejectionDetails(
+    request: NextRequest,
+    extra: AuthMfaRejectionDetails = {},
+  ): AuthMfaRejectionDetails {
+    const origin = request.headers.get("origin");
+    const state = originState(origin);
+    return {
+      originState: state,
+      originPresent: origin !== null,
+      originNull: origin === "null",
+      expectedOriginMatches: origin === web,
+      secFetchSite: secFetchSiteState(request.headers.get("sec-fetch-site")),
+      methodPost: request.method === "POST",
+      csrfResult: request.method === "POST" && origin === web ? "origin_passed" : "origin_rejected",
+      responseReferrerPolicy: "no-referrer",
+      ...extra,
+    };
+  }
+
+  function logMfaReject(
+    stage: AuthMfaStage,
+    classification: AuthMfaFailureClassification,
+    request: NextRequest,
+    extra: AuthMfaRejectionDetails = {},
+  ) {
+    logAuthMfaRejection(stage, classification, requestRejectionDetails(request, extra));
+  }
+
+  function originRejectClassification(request: NextRequest): AuthMfaFailureClassification {
+    if (request.method !== "POST") return "method_not_post";
+    const state = originState(request.headers.get("origin"));
+    if (state === "missing") return "origin_missing";
+    if (state === "null") return "origin_null";
+    if (state === "cross_origin") return "origin_cross_origin";
+    return "origin_invalid";
+  }
+
+  function flowCookieProblem(
+    flowId: string | undefined,
+    browser: string | undefined,
+  ): { classification: AuthMfaFailureClassification; pendingFlow: AuthMfaPendingFlowState } | null {
+    if (!flowId) {
+      return {
+        classification: "pending_flow_cookie_missing" as const,
+        pendingFlow: "missing_cookie" as const,
+      };
+    }
+    if (!uuid.test(flowId)) {
+      return {
+        classification: "pending_flow_cookie_invalid" as const,
+        pendingFlow: "invalid_cookie" as const,
+      };
+    }
+    if (!browser) {
+      return {
+        classification: "browser_cookie_missing" as const,
+        pendingFlow: "missing_browser" as const,
+      };
+    }
+    if (!uuid.test(browser)) {
+      return {
+        classification: "browser_cookie_invalid" as const,
+        pendingFlow: "invalid_browser" as const,
+      };
+    }
+    return null;
+  }
+
+  function sessionAalState(
+    session: { readonly assurance: "aal1" | "aal2" } | null,
+  ): AuthMfaSessionAal {
+    return session ? session.assurance : "unknown";
   }
 
   // Preserve the original disposable-test composition for its accepted regression suite.
@@ -332,8 +445,17 @@ export function createLocalComWebHandler(
   return async (request: NextRequest): Promise<NextResponse> => {
     if (config.runtime !== "hosted" && process.env.NODE_ENV !== "test") return reject(404);
     const url = new URL(request.url);
-    if (url.origin !== web) return reject(404);
     const path = url.pathname;
+    if (url.origin !== web) {
+      if (path === mfaPath) {
+        logMfaReject("origin", "request_origin_mismatch", request, {
+          expectedOriginMatches: false,
+          csrfResult: "origin_rejected",
+          pendingFlow: "not_checked",
+        });
+      }
+      return reject(404);
+    }
     if (
       ![startPath, comCallbackPath, logoutPath, comProfilePath, activityPath, mfaPath].includes(
         path,
@@ -346,8 +468,14 @@ export function createLocalComWebHandler(
       [startPath, logoutPath, activityPath, mfaPath].includes(path) &&
       !(integration && path === mfaPath && request.method === "GET") &&
       (request.method !== "POST" || request.headers.get("origin") !== web)
-    )
+    ) {
+      if (path === mfaPath) {
+        logMfaReject("origin", originRejectClassification(request), request, {
+          pendingFlow: "not_checked",
+        });
+      }
       return reject(403);
+    }
     if (
       !integration &&
       path !== logoutPath &&
@@ -382,7 +510,19 @@ export function createLocalComWebHandler(
     let delivered: { credential: string; expiresAt: number; deadline: number } | undefined;
     async function finish(session: ErpSessionBinding & { token: string }, flow: ComFlow) {
       const issued = await issueForFlow(session, flow);
-      if (!issued.delivered) return reject(issued.status);
+      if (!issued.delivered) {
+        if (path === mfaPath) {
+          logMfaReject(
+            "issue",
+            issued.status === 401 || issued.status === 403
+              ? "session_issue_rejected"
+              : "session_issue_unavailable",
+            request,
+            { pendingFlow: "valid", sessionPresent: true, sessionAal: "aal2" },
+          );
+        }
+        return reject(issued.status);
+      }
       delivered = issued.delivered;
       return redirect(web + destination);
     }
@@ -535,20 +675,29 @@ export function createLocalComWebHandler(
           if (path === mfaPath) {
             if (integration && request.method === "GET") {
               const initial = await access.currentSession();
-              if (
-                initial?.assurance !== "aal1" ||
-                !flowId ||
-                !uuid.test(flowId) ||
-                !browser ||
-                !uuid.test(browser)
-              ) {
+              if (initial?.assurance !== "aal1") {
+                logMfaReject("session", initial ? "insufficient_aal" : "session_missing", request, {
+                  sessionPresent: initial !== null,
+                  sessionAal: sessionAalState(initial),
+                });
+                return entry("denied", 401);
+              }
+              const flowProblem = flowCookieProblem(flowId, browser);
+              if (flowProblem) {
+                logMfaReject("flow", flowProblem.classification, request, {
+                  pendingFlow: flowProblem.pendingFlow,
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
                 return entry("denied", 401);
               }
               const factors = await access.listTotpFactors();
               if (factors.state !== "ok") {
-                if (factors.failure.unavailable) {
-                  logAuthMfaFailure("factors", factors.failure.classification);
-                }
+                logMfaReject("factors", factors.failure.classification, request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
                 return factors.failure.unavailable
                   ? entry("unavailable", 503)
                   : entry("denied", 401);
@@ -561,19 +710,44 @@ export function createLocalComWebHandler(
               return entry("mfa-setup", 200);
             }
             const input = await mfaInput(request, !!integration);
-            if (!input) return reject(400);
+            if (!input) {
+              logMfaReject("request", "request_invalid", request, { pendingFlow: "not_checked" });
+              return reject(400);
+            }
             if (integration) {
-              if (!flowId || !uuid.test(flowId) || !browser || !uuid.test(browser))
+              const flowProblem = flowCookieProblem(flowId, browser);
+              if (flowProblem) {
+                logMfaReject("flow", flowProblem.classification, request, {
+                  pendingFlow: flowProblem.pendingFlow,
+                });
                 return reject(401);
+              }
               if (input.action === "start" || input.action === "restart") {
                 const initial = await access.currentSession();
-                if (!initial || initial.assurance !== "aal1") return reject(401);
+                if (!initial) {
+                  logMfaReject("session", "session_missing", request, {
+                    pendingFlow: "valid",
+                    sessionPresent: false,
+                    sessionAal: "unknown",
+                  });
+                  return reject(401);
+                }
+                if (initial.assurance !== "aal1") {
+                  logMfaReject("session", "insufficient_aal", request, {
+                    pendingFlow: "valid",
+                    sessionPresent: true,
+                    sessionAal: initial.assurance,
+                  });
+                  return reject(401);
+                }
                 if (input.action === "start") {
                   const enrollment = await access.beginTotpEnrollment();
                   if (enrollment.state === "failed") {
-                    if (enrollment.failure.unavailable) {
-                      logAuthMfaFailure("enroll", enrollment.failure.classification);
-                    }
+                    logMfaReject("enroll", enrollment.failure.classification, request, {
+                      pendingFlow: "valid",
+                      sessionPresent: true,
+                      sessionAal: initial.assurance,
+                    });
                     return enrollment.failure.unavailable
                       ? entry("unavailable", 503)
                       : entry("denied", 401);
@@ -592,9 +766,11 @@ export function createLocalComWebHandler(
                 }
                 const restarted = await access.restartTotpEnrollment(input.factorId);
                 if (restarted.state === "failed") {
-                  if (restarted.failure.unavailable) {
-                    logAuthMfaFailure("enroll", restarted.failure.classification);
-                  }
+                  logMfaReject("enroll", restarted.failure.classification, request, {
+                    pendingFlow: "valid",
+                    sessionPresent: true,
+                    sessionAal: initial.assurance,
+                  });
                   return restarted.failure.unavailable
                     ? entry("unavailable", 503)
                     : entry("denied", 401);
@@ -602,42 +778,117 @@ export function createLocalComWebHandler(
                 if (restarted.state === "existing") return entry("mfa", 200);
                 return entry("mfa-setup", 200);
               }
-              const claimed = await integration.flowStore.consume(flowKey(flowId, "mfa", browser));
-              const initial = await access.currentSession();
-              if (
-                !claimed?.identity ||
-                claimed.expiresAt <= Date.now() ||
-                !initial ||
-                initial.assurance !== "aal1" ||
-                !sameSession(claimed.identity, initial)
-              )
+              const claimed = await integration.flowStore.consume(
+                flowKey(flowId!, "mfa", browser!),
+              );
+              if (!claimed) {
+                logMfaReject("flow", "pending_flow_invalid", request, {
+                  pendingFlow: "not_found",
+                });
                 return reject(401);
+              }
+              if (claimed.expiresAt <= Date.now()) {
+                logMfaReject("flow", "pending_flow_expired", request, {
+                  pendingFlow: "expired",
+                });
+                return reject(401);
+              }
+              if (!claimed.identity) {
+                logMfaReject("flow", "pending_flow_invalid", request, {
+                  pendingFlow: "identity_mismatch",
+                });
+                return reject(401);
+              }
+              const initial = await access.currentSession();
+              if (!initial) {
+                logMfaReject("session", "session_missing", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: false,
+                  sessionAal: "unknown",
+                });
+                return reject(401);
+              }
+              if (initial.assurance !== "aal1") {
+                logMfaReject("session", "insufficient_aal", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
+                return reject(401);
+              }
+              if (!sameSession(claimed.identity, initial)) {
+                logMfaReject("session", "session_mismatch", request, {
+                  pendingFlow: "identity_mismatch",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
+                return reject(401);
+              }
               const factors = await access.listTotpFactors();
               if (factors.state !== "ok") {
-                if (factors.failure.unavailable) {
-                  logAuthMfaFailure("factors", factors.failure.classification);
-                }
+                logMfaReject("factors", factors.failure.classification, request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
                 return reject(factors.failure.unavailable ? 503 : 401);
               }
               const allowedFactorIds =
                 factors.verifiedIds.length > 0 ? factors.verifiedIds : factors.unverifiedIds;
               const factorId =
                 input.factorId ?? factors.verifiedIds[0] ?? factors.unverifiedIds[0] ?? null;
-              if (!factorId || !allowedFactorIds.includes(factorId)) return reject(401);
-              const completion = await access.completeMfa(factorId, input.code);
-              if (completion.failure?.unavailable) {
-                logAuthMfaFailure("verify", completion.failure.classification);
+              if (!factorId || !allowedFactorIds.includes(factorId)) {
+                logMfaReject("factor", "factor_not_allowed", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
+                return reject(401);
               }
-              if (
-                !completion.session ||
-                completion.session.assurance !== "aal2" ||
-                !sameSession(claimed.identity, completion.session) ||
-                claimed.expiresAt <= Date.now()
-              )
+              const completion = await access.completeMfa(factorId, input.code);
+              if (!completion.session) {
+                logMfaReject(
+                  "verify",
+                  completion.failure?.classification ?? "verification_failed",
+                  request,
+                  {
+                    pendingFlow: "valid",
+                    sessionPresent: true,
+                    sessionAal: initial.assurance,
+                  },
+                );
                 return reject(completion.failure?.unavailable ? 503 : 401);
+              }
+              if (completion.session.assurance !== "aal2") {
+                logMfaReject("session", "insufficient_aal", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: completion.session.assurance,
+                });
+                return reject(401);
+              }
+              if (!sameSession(claimed.identity, completion.session)) {
+                logMfaReject("session", "session_mismatch", request, {
+                  pendingFlow: "identity_mismatch",
+                  sessionPresent: true,
+                  sessionAal: completion.session.assurance,
+                });
+                return reject(401);
+              }
+              if (claimed.expiresAt <= Date.now()) {
+                logMfaReject("flow", "pending_flow_expired", request, {
+                  pendingFlow: "expired",
+                  sessionPresent: true,
+                  sessionAal: completion.session.assurance,
+                });
+                return reject(401);
+              }
               return finish(completion.session, claimed);
             }
-            if (input.action !== "verify") return reject(400);
+            if (input.action !== "verify") {
+              logMfaReject("request", "request_invalid", request, { pendingFlow: "not_checked" });
+              return reject(400);
+            }
             const flow = flowId ? legacyPending?.get(flowId) : undefined;
             if (
               !flowId ||
@@ -645,23 +896,96 @@ export function createLocalComWebHandler(
               flow.busy ||
               legacyPending?.get(flowId) !== flow ||
               !input.factorId
-            )
+            ) {
+              logMfaReject(
+                "flow",
+                !flowId
+                  ? "pending_flow_cookie_missing"
+                  : !flow
+                    ? "pending_flow_invalid"
+                    : flow.busy || legacyPending?.get(flowId) !== flow
+                      ? "pending_flow_invalid"
+                      : "factor_not_allowed",
+                request,
+                { pendingFlow: !flowId ? "missing_cookie" : "not_found" },
+              );
               return reject(401);
+            }
             flow.busy = true;
             try {
               const initial = await access.currentSession();
-              if (!initial || !sameSession(flow.binding, initial)) return reject(401);
+              if (!initial) {
+                logMfaReject("session", "session_missing", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: false,
+                  sessionAal: "unknown",
+                });
+                return reject(401);
+              }
+              if (!sameSession(flow.binding, initial)) {
+                logMfaReject("session", "session_mismatch", request, {
+                  pendingFlow: "identity_mismatch",
+                  sessionPresent: true,
+                  sessionAal: initial.assurance,
+                });
+                return reject(401);
+              }
               const completion = await access.completeMfa(input.factorId, input.code);
+              if (!completion.session) {
+                logMfaReject(
+                  "verify",
+                  completion.failure?.classification ?? "verification_failed",
+                  request,
+                  {
+                    pendingFlow: "valid",
+                    sessionPresent: true,
+                    sessionAal: initial.assurance,
+                  },
+                );
+                return reject(completion.failure?.unavailable ? 503 : 401);
+              }
+              if (completion.session.assurance !== "aal2") {
+                logMfaReject("session", "insufficient_aal", request, {
+                  pendingFlow: "valid",
+                  sessionPresent: true,
+                  sessionAal: completion.session.assurance,
+                });
+                return reject(401);
+              }
               if (
-                !completion.session ||
-                completion.session.assurance !== "aal2" ||
                 !sameSession(flow.binding, completion.session) ||
                 legacyPending?.get(flowId) !== flow ||
                 flow.expiresAt <= Date.now()
-              )
-                return reject(completion.failure?.unavailable ? 503 : 401);
+              ) {
+                logMfaReject(
+                  "session",
+                  !sameSession(flow.binding, completion.session)
+                    ? "session_mismatch"
+                    : "pending_flow_expired",
+                  request,
+                  {
+                    pendingFlow:
+                      legacyPending?.get(flowId) !== flow || flow.expiresAt <= Date.now()
+                        ? "expired"
+                        : "identity_mismatch",
+                    sessionPresent: true,
+                    sessionAal: completion.session.assurance,
+                  },
+                );
+                return reject(401);
+              }
               legacyPending?.delete(flowId);
               const result = await callApi("issue", completion.session.token, flowId);
+              if (result !== 204) {
+                logMfaReject(
+                  "issue",
+                  result === 401 || result === 403
+                    ? "session_issue_rejected"
+                    : "session_issue_unavailable",
+                  request,
+                  { pendingFlow: "valid", sessionPresent: true, sessionAal: "aal2" },
+                );
+              }
               return result === 204 ? redirect(web + comProfilePath) : reject(result);
             } finally {
               flow.busy = false;
@@ -707,7 +1031,17 @@ export function createLocalComWebHandler(
       );
 
       if (delivered && response.status === 303) {
-        if (!browser || delivered.deadline <= Date.now()) return entry("denied", 401);
+        if (!browser || delivered.deadline <= Date.now()) {
+          if (path === mfaPath) {
+            logMfaReject(
+              "flow",
+              !browser ? "browser_cookie_missing" : "pending_flow_expired",
+              request,
+              { pendingFlow: !browser ? "missing_browser" : "expired" },
+            );
+          }
+          return entry("denied", 401);
+        }
         const options = { ...secureCookie, expires: new Date(delivered.expiresAt) };
         response.cookies.set(completionCookie, delivered.credential, options);
         response.cookies.set(browserCookie, browser, options);
@@ -774,6 +1108,9 @@ export function createLocalComWebHandler(
       if (path === startPath && !startFailureLogged) {
         const failure = classifyUnexpectedStartFailure(error);
         logAuthStartFailure(failure.diagnostic, failure.classification);
+      }
+      if (path === mfaPath) {
+        logMfaReject("unexpected", "provider_error", request, { pendingFlow: "not_checked" });
       }
       const failure = integration ? entry("unavailable", 503) : reject(503);
       if (integration && path === logoutPath) expireCookie(failure, completionCookie);

@@ -666,6 +666,11 @@ export async function withNextComRequest(
     if (value !== null) response.headers.set(name, value);
   }
   response.headers.set("Cache-Control", noStore);
-  response.headers.set("Referrer-Policy", authHeaders["Referrer-Policy"]);
+  response.headers.set(
+    "Referrer-Policy",
+    handled.headers.get("Referrer-Policy") === "same-origin"
+      ? "same-origin"
+      : authHeaders["Referrer-Policy"],
+  );
   return response;
 }

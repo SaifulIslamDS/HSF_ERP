@@ -247,12 +247,12 @@ function scenario(
     method = "GET",
     cookies = jar,
     body?: URLSearchParams,
-    origin = origins.webOrigin,
+    origin: string | null = origins.webOrigin,
   ) {
     const headers = new Headers({
       cookie: [...cookies].map(([name, value]) => name + "=" + value).join("; "),
     });
-    if (method === "POST") headers.set("origin", origin);
+    if (method === "POST" && origin !== null) headers.set("origin", origin);
     if (body) headers.set("content-type", "application/x-www-form-urlencoded");
     return new NextRequest(new URL(path, origins.webOrigin), {
       method,
@@ -344,6 +344,7 @@ it("enrolls TOTP on POST, preserves pending setup, restarts explicitly and requi
   const setup = await test.handler(test.input("/auth/com/mfa"));
   expect(setup.status).toBe(200);
   expect(setup.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+  expect(setup.headers.get("referrer-policy")).toBe("same-origin");
   expect(setup.headers.get("content-security-policy")).toContain("img-src 'self';");
   const setupHtml = await setup.text();
   expect(setupHtml).toContain("Set up your authenticator");
@@ -377,6 +378,7 @@ it("enrolls TOTP on POST, preserves pending setup, restarts explicitly and requi
   expect(start.status).toBe(200);
   expect(start.headers.get("location")).toBeNull();
   expect(start.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+  expect(start.headers.get("referrer-policy")).toBe("same-origin");
   expect(start.headers.get("content-security-policy")).toContain("img-src 'self' data:");
   const firstHtml = await start.text();
   expect(firstHtml).toContain("Set up your authenticator");
@@ -452,6 +454,7 @@ it("enrolls TOTP on POST, preserves pending setup, restarts explicitly and requi
   const verified = await test.handler(test.input("/auth/com/mfa", "POST", test.jar, encoded));
   expect(verified.status).toBe(303);
   expect(verified.headers.get("location")).toBe(origins.webOrigin + "/dashboard");
+  expect(verified.headers.get("referrer-policy")).toBe("no-referrer");
   test.keep(verified);
   expect(test.issued()).toBe(1);
 
@@ -554,6 +557,130 @@ it("never removes a verified factor while cleaning up a concurrent enrollment ra
   expect(test.unenrolls[0]).not.toBe(verifiedFactorId);
 });
 
+it("rejects and safely classifies missing, null, invalid and cross-origin MFA POSTs", async () => {
+  const errors: string[] = [];
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  });
+  const test = scenario();
+  await test.startAndCallback();
+  const cases: Array<{ origin: string | null; expected: Record<string, unknown> }> = [
+    {
+      origin: "https://evil.invalid",
+      expected: {
+        classification: "origin_cross_origin",
+        originState: "cross_origin",
+        originPresent: true,
+        originNull: false,
+        expectedOriginMatches: false,
+        csrfResult: "origin_rejected",
+        pendingFlow: "not_checked",
+      },
+    },
+    {
+      origin: "null",
+      expected: {
+        classification: "origin_null",
+        originState: "null",
+        originPresent: true,
+        originNull: true,
+        expectedOriginMatches: false,
+        csrfResult: "origin_rejected",
+        pendingFlow: "not_checked",
+      },
+    },
+    {
+      origin: null,
+      expected: {
+        classification: "origin_missing",
+        originState: "missing",
+        originPresent: false,
+        originNull: false,
+        expectedOriginMatches: false,
+        csrfResult: "origin_rejected",
+        pendingFlow: "not_checked",
+      },
+    },
+    {
+      origin: "not-a-url",
+      expected: {
+        classification: "origin_invalid",
+        originState: "invalid",
+        originPresent: true,
+        originNull: false,
+        expectedOriginMatches: false,
+        csrfResult: "origin_rejected",
+        pendingFlow: "not_checked",
+      },
+    },
+  ];
+  for (const item of cases) {
+    const response = await test.handler(
+      test.input(
+        "/auth/com/mfa",
+        "POST",
+        test.jar,
+        new URLSearchParams({ action: "start" }),
+        item.origin,
+      ),
+    );
+    expect(response.status).toBe(403);
+  }
+  expect(errors).toHaveLength(cases.length);
+  for (const [index, item] of cases.entries()) {
+    const logged = JSON.parse(errors[index] ?? "") as Record<string, unknown>;
+    expect(logged).toMatchObject({
+      diagnostic: "AUTH_MFA",
+      stage: "origin",
+      methodPost: true,
+      secFetchSite: "missing",
+      responseReferrerPolicy: "no-referrer",
+      ...item.expected,
+    });
+  }
+  expect(test.enrollAttempts()).toBe(0);
+  const joined = errors.join("\n");
+  expect(joined).not.toContain("evil.invalid");
+  expect(joined).not.toContain(email);
+  expect(joined).not.toContain(test.initialToken());
+  expect(joined).not.toContain(test.totpSecret);
+  vi.restoreAllMocks();
+});
+
+it("logs missing pending-flow and unauthorized pre-enrollment rejection safely", async () => {
+  const errors: string[] = [];
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  });
+  const test = scenario();
+  await test.startAndCallback();
+  const missingFlow = await test.handler(
+    test.input("/auth/com/mfa", "POST", new Map(), new URLSearchParams({ action: "start" })),
+  );
+  expect(missingFlow.status).toBe(401);
+  expect(JSON.parse(errors[0] ?? "")).toMatchObject({
+    diagnostic: "AUTH_MFA",
+    stage: "flow",
+    classification: "pending_flow_cookie_missing",
+    pendingFlow: "missing_cookie",
+    csrfResult: "origin_passed",
+  });
+  const noSession = scenario();
+  const denied = await noSession.handler(noSession.input("/auth/com/mfa"));
+  expect(denied.status).toBe(401);
+  expect(denied.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(JSON.parse(errors[1] ?? "")).toMatchObject({
+    diagnostic: "AUTH_MFA",
+    stage: "session",
+    classification: "session_missing",
+    sessionPresent: false,
+    sessionAal: "unknown",
+  });
+  expect(errors.join("\n")).not.toContain(email);
+  expect(errors.join("\n")).not.toContain(test.initialToken());
+  vi.restoreAllMocks();
+});
+
 it("returns a safe unavailable state on 403 TOTP enrollment disabled and allows retry", async () => {
   const errors: string[] = [];
   vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
@@ -583,6 +710,17 @@ it("returns a safe unavailable state on 403 TOTP enrollment disabled and allows 
     diagnostic: "AUTH_MFA",
     stage: "enroll",
     classification: "totp_enroll_disabled",
+    originState: "same_origin",
+    originPresent: true,
+    originNull: false,
+    expectedOriginMatches: true,
+    secFetchSite: "missing",
+    methodPost: true,
+    csrfResult: "origin_passed",
+    pendingFlow: "valid",
+    sessionPresent: true,
+    sessionAal: "aal1",
+    responseReferrerPolicy: "no-referrer",
   });
   expect(errors.join("\n")).not.toContain("hidden provider message");
   expect(errors.join("\n")).not.toContain(email);
@@ -633,6 +771,17 @@ it("classifies a 403 verify-disabled response without leaking provider details",
     diagnostic: "AUTH_MFA",
     stage: "verify",
     classification: "totp_verify_disabled",
+    originState: "same_origin",
+    originPresent: true,
+    originNull: false,
+    expectedOriginMatches: true,
+    secFetchSite: "missing",
+    methodPost: true,
+    csrfResult: "origin_passed",
+    pendingFlow: "valid",
+    sessionPresent: true,
+    sessionAal: "aal1",
+    responseReferrerPolicy: "no-referrer",
   });
   expect(errors.join("\n")).not.toContain("hidden verify message");
   expect(errors.join("\n")).not.toContain(email);

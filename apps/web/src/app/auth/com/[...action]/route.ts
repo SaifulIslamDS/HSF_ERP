@@ -4,6 +4,7 @@ import {
   logAuthStartFailure,
 } from "@/lib/auth-start-diagnostics.server";
 import { hostedComHandler } from "@/lib/hosted-com.server";
+import { logAuthMfaRejection } from "@/lib/auth-mfa-diagnostics.server";
 
 export const dynamic = "force-dynamic";
 
@@ -15,16 +16,29 @@ const unavailable = () =>
 
 async function handle(request: NextRequest): Promise<Response> {
   const isStartPost = request.method === "POST" && request.nextUrl.pathname === "/auth/com/start";
+  const isMfaRequest = request.nextUrl.pathname === "/auth/com/mfa";
   let handler: ReturnType<typeof hostedComHandler>;
   try {
     handler = hostedComHandler();
   } catch (error) {
     logAuthStartFailure("AUTH_START_CONFIG", classifyAuthStartConfigError(error));
+    if (isMfaRequest) {
+      logAuthMfaRejection("config", "configuration_invalid", {
+        methodPost: request.method === "POST",
+        pendingFlow: "not_checked",
+      });
+    }
     return unavailable();
   }
   if (!handler) {
     if (isStartPost) {
       logAuthStartFailure("AUTH_START_CONFIG", "institutional_auth_disabled");
+    }
+    if (isMfaRequest) {
+      logAuthMfaRejection("config", "institutional_auth_disabled", {
+        methodPost: request.method === "POST",
+        pendingFlow: "not_checked",
+      });
     }
     return new Response(null, { status: 404 });
   }
