@@ -4,6 +4,32 @@
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
 **Last updated:** 27 December 2026
 
+## Hosted database authentication incident — 27 December 2026
+
+TLS trust remains verified in production (`AUTH_START_DB_TLS_READY` with
+`caLoaded: true`, `rejectUnauthorized: true`, `hostnameVerification: true`), but
+the hosted web composition still returns
+`AUTH_START_DB_PERMISSION / authentication_failed` while the restricted role
+connects successfully from the owner's local Windows `pg.Client`. The incident
+is unresolved pending hosted runtime isolation.
+
+- **Temporary diagnostics.** `packages/database/src/postgres-diagnostics.ts` and
+  `apps/web/src/lib/hosted-db-diagnostic.server.ts` are server-only, gated by
+  production-only `HSF_COM_WEB_DIAG_*` variables, and log only allowlisted
+  stages, booleans and SQLSTATE classifications. The runtime compares the actual
+  `HSF_COM_WEB_DATABASE_URL` effective credentials using HMAC signatures and,
+  only when they match, performs one bounded read-only comparison of explicit
+  `pg.Client` fields, connection-string options, `PrismaPg` and the hosted
+  roster read. No public diagnostic endpoint and no secret logging were added.
+- **Owner local diagnostic.** `scripts/diagnostics/web-connection-diagnostic.ps1`
+  prompts for the web-role password without echo, runs the local URI/credential
+  and driver comparison, and with `-PrepareHostedVerification` copies the
+  temporary Netlify verification variables to the clipboard without printing
+  them.
+- **Unchanged controls.** TLS verification, Google-only authentication, MFA,
+  RBAC, roster controls, release binding, least-privilege roles and private API
+  access were not changed. No password was rotated.
+
 ## Explicit verified Supabase database TLS — 27 December 2026
 
 Live evidence on production commit `649dc89` showed `POST /auth/com/start`

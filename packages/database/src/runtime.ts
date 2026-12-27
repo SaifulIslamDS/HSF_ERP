@@ -10,3 +10,15 @@ export {
   verifySupabaseRootCa,
   type VerifiedPostgresOptions,
 } from "./postgres-tls.js";
+// Temporary incident diagnostics; remove after hosted authentication is resolved.
+export {
+  HOSTED_WEB_DIAG_EXPECTED,
+  HOSTED_WEB_DIAG_ENVIRONMENT,
+  createHostedDiagnosticVerificationMaterial,
+  evaluateHostedDiagnosticSecrets,
+  evaluateLocalHostedConnection,
+  runHostedDatabaseIsolation,
+  type DriverComparisonResult,
+  type HostedRuntimeDiagnosticInspection,
+  type LocalConnectionDiagnostic,
+} from "./postgres-diagnostics.js";

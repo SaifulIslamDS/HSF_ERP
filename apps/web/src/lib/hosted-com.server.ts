@@ -5,6 +5,7 @@ import { createComEnrollmentRosterReader, createComFlowStore } from "@hsf/databa
 import type { NextRequest, NextResponse } from "next/server";
 import { createLocalComWebHandler } from "./local-com-staging.server";
 import { logAuthStartDatabaseTls } from "./auth-start-diagnostics.server";
+import { runHostedDatabaseDiagnosticsOnce } from "./hosted-db-diagnostic.server";
 
 /**
  * Institutional read-only pilot composition.
@@ -47,6 +48,7 @@ function database(): PrismaClient {
     rejectUnauthorized: options.ssl.rejectUnauthorized,
     hostnameVerification: !Object.hasOwn(options.ssl, "checkServerIdentity"),
   });
+  void runHostedDatabaseDiagnosticsOnce();
   return new PrismaClient({ adapter: new PrismaPg(options) });
 }
 
