@@ -20,7 +20,11 @@ import {
 } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { classifyProviderStartError, logAuthStartFailure } from "./auth-start-diagnostics.server";
-import type { AuthMfaFailureClassification } from "./auth-mfa-diagnostics.server";
+import type {
+  AuthMfaEnrollReason,
+  AuthMfaFailureClassification,
+  AuthMfaRejectionDetails,
+} from "./auth-mfa-diagnostics.server";
 
 export const comProfilePath = "/administration/organization-profile";
 export const comCallbackPath = "/auth/com/callback";
@@ -77,7 +81,251 @@ function reject(status: number): Response {
 type MfaFailure = {
   readonly classification: AuthMfaFailureClassification;
   readonly unavailable: boolean;
+  readonly details?: AuthMfaRejectionDetails;
 };
+
+const totpQrPrefix = "data:image/svg+xml;utf-8,";
+const maxTotpQrLength = 1_048_576;
+
+function parseSvgAttributes(source: string): Map<string, string> | null {
+  const attributes = new Map<string, string>();
+  const pattern = /([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let consumed = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    if (source.slice(consumed, match.index).trim() !== "") return null;
+    const name = match[1];
+    if (!name || attributes.has(name)) return null;
+    attributes.set(name, match[2] ?? match[3] ?? "");
+    consumed = pattern.lastIndex;
+  }
+  if (source.slice(consumed).trim() !== "") return null;
+  return attributes;
+}
+
+function unsafeSvgContent(value: string): boolean {
+  return (
+    /<!DOCTYPE|<!ENTITY|<!\[CDATA\[/i.test(value) ||
+    /<\s*(?:script|foreignObject|iframe|object|embed|image|use|a|style|animate|set)\b/i.test(
+      value,
+    ) ||
+    /(?:^|\s)on[a-z]+\s*=/i.test(value) ||
+    /(?:^|[\s:])href\s*=/i.test(value) ||
+    /javascript:|data:|url\s*\(|expression\s*\(/i.test(value)
+  );
+}
+
+function validateQrSvgPayload(payload: string): "valid" | "invalid" | "unsafe" {
+  if (!payload || payload.includes("\0")) return "invalid";
+  let text = payload.trim();
+  if (text.startsWith("<?")) {
+    const end = text.indexOf("?>");
+    if (end < 0) return "invalid";
+    const declaration = text.slice(2, end).trim();
+    if (
+      !/^xml\s+version\s*=\s*["']1\.0["'](?:\s+encoding\s*=\s*["']utf-8["'])?$/i.test(declaration)
+    ) {
+      return unsafeSvgContent(declaration) ? "unsafe" : "invalid";
+    }
+    text = text.slice(end + 2).trimStart();
+  }
+  while (text.startsWith("<!--")) {
+    const end = text.indexOf("-->");
+    if (end < 0) return "invalid";
+    const comment = text.slice(4, end);
+    if (/[<>]/.test(comment) || comment.includes("--")) return "invalid";
+    text = text.slice(end + 3).trimStart();
+  }
+  const rootMatch = /^<svg\b([^>]*)>/.exec(text);
+  if (!rootMatch) return unsafeSvgContent(text) ? "unsafe" : "invalid";
+  if ((rootMatch[1] ?? "").includes("<")) return "invalid";
+  const rootAttributes = parseSvgAttributes(rootMatch[1] ?? "");
+  if (!rootAttributes) return "invalid";
+  const rootAllowed = new Set([
+    "width",
+    "height",
+    "viewBox",
+    "xmlns",
+    "xmlns:xlink",
+    "version",
+    "preserveAspectRatio",
+  ]);
+  for (const [name, value] of rootAttributes) {
+    if (!rootAllowed.has(name)) return unsafeSvgContent(name + "=" + value) ? "unsafe" : "invalid";
+    if (name === "xmlns" && value !== "http://www.w3.org/2000/svg") return "unsafe";
+    if (name === "xmlns:xlink" && value !== "http://www.w3.org/1999/xlink") return "unsafe";
+    if (name === "width" || name === "height") {
+      if (!/^\d+(?:\.\d+)?(?:px)?$/.test(value)) return "invalid";
+      const size = Number.parseFloat(value);
+      if (!Number.isFinite(size) || size <= 0 || size > 4096) return "invalid";
+    } else if (name === "viewBox") {
+      if (!/^\s*-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){3}\s*$/.test(value)) return "invalid";
+    } else if (name === "version") {
+      if (!/^\d+(?:\.\d+)?$/.test(value)) return "invalid";
+    } else if (name === "preserveAspectRatio") {
+      if (!/^[a-zA-Z0-9\s-]+$/.test(value)) return "invalid";
+    }
+  }
+  if (rootAttributes.get("xmlns") !== "http://www.w3.org/2000/svg") return "invalid";
+  const afterRoot = text.slice(rootMatch[0].length);
+  const closing = afterRoot.lastIndexOf("</svg>");
+  if (closing < 0 || afterRoot.slice(closing + 6).trim() !== "") {
+    return unsafeSvgContent(afterRoot) ? "unsafe" : "invalid";
+  }
+  const body = afterRoot.slice(0, closing);
+  const rectAllowed = new Set(["x", "y", "width", "height", "style", "fill", "stroke"]);
+  const styleToken = /^(?:fill\s*:\s*(?:black|white|none)|stroke\s*:\s*none)$/i;
+  let cursor = 0;
+  while (cursor < body.length) {
+    while (cursor < body.length && /\s/.test(body[cursor] ?? "")) cursor += 1;
+    if (cursor >= body.length) break;
+    if (!/<rect(?:\s|\/)/.test(body.slice(cursor, cursor + 6))) {
+      return unsafeSvgContent(body.slice(cursor)) ? "unsafe" : "invalid";
+    }
+    const openEnd = body.indexOf(">", cursor);
+    if (openEnd < 0) return "invalid";
+    const tag = body.slice(cursor, openEnd + 1);
+    const inner = tag.slice(5, -1);
+    if (!inner.trimEnd().endsWith("/")) return "invalid";
+    const attrText = inner.trimEnd().slice(0, -1).trim();
+    if (attrText.includes("<")) return "invalid";
+    const attributes = parseSvgAttributes(attrText);
+    if (!attributes) return "invalid";
+    for (const [name, value] of attributes) {
+      if (!rectAllowed.has(name))
+        return unsafeSvgContent(name + "=" + value) ? "unsafe" : "invalid";
+      if (name === "style") {
+        const tokens = value
+          .split(";")
+          .map((token) => token.trim())
+          .filter(Boolean);
+        if (tokens.length === 0 || tokens.some((token) => !styleToken.test(token))) {
+          return unsafeSvgContent(value) ? "unsafe" : "invalid";
+        }
+      } else if (name === "fill" || name === "stroke") {
+        if (!/^(?:black|white|none)$/i.test(value)) return "unsafe";
+      } else {
+        if (!/^\d+(?:\.\d+)?(?:px)?$/.test(value)) return "invalid";
+        const numeric = Number.parseFloat(value);
+        if (!Number.isFinite(numeric) || numeric < 0 || numeric > 4096) return "invalid";
+      }
+    }
+    cursor = openEnd + 1;
+  }
+  return "valid";
+}
+
+function enrollmentValidationFailure(
+  classification: AuthMfaFailureClassification,
+  reason: AuthMfaEnrollReason,
+  details: AuthMfaRejectionDetails,
+): { ok: false; failure: MfaFailure } {
+  return {
+    ok: false,
+    failure: {
+      classification,
+      unavailable: true,
+      details: { ...details, reason },
+    },
+  };
+}
+
+export function validateTotpEnrollmentResponse(
+  data: unknown,
+):
+  | { ok: true; factorId: string; qrCode: string; secret: string }
+  | { ok: false; failure: MfaFailure } {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    return enrollmentValidationFailure("enroll_response_invalid", "response_not_object", {
+      factorIdPresent: false,
+      factorIdValid: false,
+      factorTypeTotp: false,
+      totpPresent: false,
+      qrCodePresent: false,
+      qrCodeFormatValid: false,
+      qrCodeSvgValid: false,
+      qrCodeSafe: false,
+      qrCodeSizeValid: false,
+      secretPresent: false,
+      secretFormatValid: false,
+    });
+  }
+  const record = data as Record<string, unknown>;
+  const factorId = typeof record.id === "string" ? record.id : "";
+  const totp =
+    record.totp !== null && typeof record.totp === "object" && !Array.isArray(record.totp)
+      ? (record.totp as Record<string, unknown>)
+      : null;
+  const qrCode = typeof totp?.qr_code === "string" ? totp.qr_code : "";
+  const secret = typeof totp?.secret === "string" ? totp.secret.trim() : "";
+  const qrCodeFormatValid = qrCode.startsWith(totpQrPrefix);
+  const qrCodeSizeValid = qrCode.length > 0 && qrCode.length <= maxTotpQrLength;
+  const qrSvgStatus =
+    qrCodeFormatValid && qrCodeSizeValid
+      ? validateQrSvgPayload(qrCode.slice(totpQrPrefix.length))
+      : ("invalid" as const);
+  const secretFormatValid =
+    secret.length >= 16 && secret.length <= 128 && /^[A-Z2-7]+=*$/i.test(secret);
+  const details: AuthMfaRejectionDetails = {
+    factorIdPresent: factorId.length > 0,
+    factorIdValid: uuid.test(factorId),
+    factorTypeTotp: record.type === "totp",
+    totpPresent: totp !== null,
+    qrCodePresent: qrCode.length > 0,
+    qrCodeFormatValid,
+    qrCodeSizeValid,
+    qrCodeSvgValid: qrSvgStatus === "valid",
+    qrCodeSafe: qrSvgStatus === "valid",
+    secretPresent: secret.length > 0,
+    secretFormatValid,
+  };
+  if (!details.factorIdPresent) {
+    return enrollmentValidationFailure("enroll_factor_id_missing", "factor_id_missing", details);
+  }
+  if (!details.factorIdValid) {
+    return enrollmentValidationFailure("enroll_factor_id_invalid", "factor_id_invalid", details);
+  }
+  if (!details.factorTypeTotp) {
+    return enrollmentValidationFailure(
+      "enroll_factor_type_invalid",
+      "factor_type_not_totp",
+      details,
+    );
+  }
+  if (!details.totpPresent) {
+    return enrollmentValidationFailure("enroll_totp_missing", "totp_missing", details);
+  }
+  if (!details.qrCodePresent) {
+    return enrollmentValidationFailure("enroll_qr_code_missing", "qr_code_missing", details);
+  }
+  if (!qrCodeFormatValid) {
+    return enrollmentValidationFailure(
+      "enroll_qr_code_format_invalid",
+      "qr_code_format_invalid",
+      details,
+    );
+  }
+  if (!qrCodeSizeValid) {
+    return enrollmentValidationFailure("enroll_qr_code_too_large", "qr_code_too_large", details);
+  }
+  if (qrSvgStatus === "unsafe") {
+    return enrollmentValidationFailure("enroll_qr_code_unsafe", "qr_code_unsafe", details);
+  }
+  if (qrSvgStatus !== "valid") {
+    return enrollmentValidationFailure(
+      "enroll_qr_code_svg_invalid",
+      "qr_code_svg_invalid",
+      details,
+    );
+  }
+  if (!details.secretPresent) {
+    return enrollmentValidationFailure("enroll_secret_missing", "secret_missing", details);
+  }
+  if (!secretFormatValid) {
+    return enrollmentValidationFailure("enroll_secret_invalid", "secret_invalid", details);
+  }
+  return { ok: true, factorId, qrCode, secret };
+}
 
 function mfaErrorDetails(error: unknown) {
   if (error === null || typeof error !== "object" || Array.isArray(error)) {
@@ -461,32 +709,6 @@ export function createSupabaseComAccess(
     };
   }
 
-  function validatedTotpEnrollment(
-    data: unknown,
-  ): { ok: true; factorId: string; qrCode: string; secret: string } | { ok: false } {
-    if (data === null || typeof data !== "object" || Array.isArray(data)) return { ok: false };
-    const record = data as Record<string, unknown>;
-    const totp =
-      record.totp !== null && typeof record.totp === "object" && !Array.isArray(record.totp)
-        ? (record.totp as Record<string, unknown>)
-        : null;
-    const qrCode = typeof totp?.qr_code === "string" ? totp.qr_code : "";
-    const secret = typeof totp?.secret === "string" ? totp.secret.trim() : "";
-    const factorId = typeof record.id === "string" ? record.id : "";
-    if (
-      record.type !== "totp" ||
-      !uuid.test(factorId) ||
-      !/^data:image\/svg\+xml(?:;utf-8|;base64),/.test(qrCode) ||
-      qrCode.length > 131_072 ||
-      secret.length < 16 ||
-      secret.length > 128 ||
-      !/^[A-Z2-7]+=*$/i.test(secret)
-    ) {
-      return { ok: false };
-    }
-    return { ok: true, factorId, qrCode, secret };
-  }
-
   async function beginTotpEnrollment(): Promise<TotpEnrollmentStart> {
     const factors = await listTotpFactors();
     if (factors.state === "failed") return factors;
@@ -500,17 +722,23 @@ export function createSupabaseComAccess(
     if (error || !data) {
       return { state: "failed", failure: classifyMfaFailure(error, "enroll") };
     }
-    const validated = validatedTotpEnrollment(data);
+    const validated = validateTotpEnrollmentResponse(data);
     if (!validated.ok) {
-      return {
-        state: "failed",
-        failure: { classification: "provider_error", unavailable: true },
-      };
+      return { state: "failed", failure: validated.failure };
     }
     const after = await listTotpFactors();
     if (after.state === "failed") {
       await auth.mfa.unenroll({ factorId: validated.factorId });
-      return after;
+      return {
+        state: "failed",
+        failure: {
+          ...after.failure,
+          details: {
+            ...(after.failure.details ?? {}),
+            reason: "post_enroll_factor_refresh_failed",
+          },
+        },
+      };
     }
     if (after.verifiedIds.length > 0) {
       // A concurrent verification completed. Never expose a new factor to an

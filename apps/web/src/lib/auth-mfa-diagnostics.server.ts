@@ -33,6 +33,18 @@ export const AUTH_MFA_CLASSIFICATIONS = [
   "insufficient_aal",
   "session_mismatch",
   "factor_not_allowed",
+  "enroll_response_invalid",
+  "enroll_factor_id_missing",
+  "enroll_factor_id_invalid",
+  "enroll_factor_type_invalid",
+  "enroll_totp_missing",
+  "enroll_qr_code_missing",
+  "enroll_qr_code_format_invalid",
+  "enroll_qr_code_svg_invalid",
+  "enroll_qr_code_unsafe",
+  "enroll_qr_code_too_large",
+  "enroll_secret_missing",
+  "enroll_secret_invalid",
   "totp_enroll_disabled",
   "totp_verify_disabled",
   "factor_conflict",
@@ -46,6 +58,23 @@ export const AUTH_MFA_CLASSIFICATIONS = [
   "configuration_invalid",
 ] as const;
 export type AuthMfaFailureClassification = (typeof AUTH_MFA_CLASSIFICATIONS)[number];
+
+export const AUTH_MFA_ENROLL_REASONS = [
+  "response_not_object",
+  "factor_id_missing",
+  "factor_id_invalid",
+  "factor_type_not_totp",
+  "totp_missing",
+  "qr_code_missing",
+  "qr_code_format_invalid",
+  "qr_code_svg_invalid",
+  "qr_code_unsafe",
+  "qr_code_too_large",
+  "secret_missing",
+  "secret_invalid",
+  "post_enroll_factor_refresh_failed",
+] as const;
+export type AuthMfaEnrollReason = (typeof AUTH_MFA_ENROLL_REASONS)[number];
 
 export const AUTH_MFA_ORIGIN_STATES = [
   "same_origin",
@@ -100,10 +129,23 @@ export type AuthMfaRejectionDetails = Readonly<{
   sessionPresent?: boolean;
   sessionAal?: AuthMfaSessionAal;
   responseReferrerPolicy?: AuthMfaReferrerPolicy;
+  reason?: AuthMfaEnrollReason;
+  factorIdPresent?: boolean;
+  factorIdValid?: boolean;
+  factorTypeTotp?: boolean;
+  totpPresent?: boolean;
+  qrCodePresent?: boolean;
+  qrCodeFormatValid?: boolean;
+  qrCodeSvgValid?: boolean;
+  qrCodeSafe?: boolean;
+  qrCodeSizeValid?: boolean;
+  secretPresent?: boolean;
+  secretFormatValid?: boolean;
 }>;
 
 const stageAllowlist = new Set<string>(AUTH_MFA_STAGES);
 const classificationAllowlist = new Set<string>(AUTH_MFA_CLASSIFICATIONS);
+const enrollReasonAllowlist = new Set<string>(AUTH_MFA_ENROLL_REASONS);
 const originAllowlist = new Set<string>(AUTH_MFA_ORIGIN_STATES);
 const secFetchSiteAllowlist = new Set<string>(AUTH_MFA_SEC_FETCH_SITES);
 const csrfAllowlist = new Set<string>(AUTH_MFA_CSRF_RESULTS);
@@ -173,6 +215,24 @@ export function logAuthMfaRejection(
     referrerPolicyAllowlist.has(details.responseReferrerPolicy)
   ) {
     entry.responseReferrerPolicy = details.responseReferrerPolicy;
+  }
+  if (details.reason && enrollReasonAllowlist.has(details.reason)) {
+    entry.reason = details.reason;
+  }
+  for (const key of [
+    "factorIdPresent",
+    "factorIdValid",
+    "factorTypeTotp",
+    "totpPresent",
+    "qrCodePresent",
+    "qrCodeFormatValid",
+    "qrCodeSvgValid",
+    "qrCodeSafe",
+    "qrCodeSizeValid",
+    "secretPresent",
+    "secretFormatValid",
+  ] as const) {
+    if (typeof details[key] === "boolean") entry[key] = details[key];
   }
   console.error(JSON.stringify(entry));
 }

@@ -747,6 +747,7 @@ export function createLocalComWebHandler(
                       pendingFlow: "valid",
                       sessionPresent: true,
                       sessionAal: initial.assurance,
+                      ...(enrollment.failure.details ?? {}),
                     });
                     return enrollment.failure.unavailable
                       ? entry("unavailable", 503)
@@ -770,6 +771,7 @@ export function createLocalComWebHandler(
                     pendingFlow: "valid",
                     sessionPresent: true,
                     sessionAal: initial.assurance,
+                    ...(restarted.failure.details ?? {}),
                   });
                   return restarted.failure.unavailable
                     ? entry("unavailable", 503)

@@ -92,3 +92,53 @@ it("logs only allowlisted safe rejection evidence", () => {
   expect(joined).not.toContain("raw-cookie-value");
   vi.restoreAllMocks();
 });
+
+it("logs only allowlisted enrollment validation reasons and safe booleans", () => {
+  const errors: string[] = [];
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  });
+  logAuthMfaRejection("enroll", "enroll_qr_code_too_large", {
+    reason: "qr_code_too_large",
+    factorIdPresent: true,
+    factorIdValid: true,
+    factorTypeTotp: true,
+    totpPresent: true,
+    qrCodePresent: true,
+    qrCodeFormatValid: true,
+    qrCodeSvgValid: false,
+    qrCodeSafe: false,
+    qrCodeSizeValid: false,
+    secretPresent: true,
+    secretFormatValid: true,
+  });
+  logAuthMfaRejection("enroll", "enroll_qr_code_unsafe", {
+    reason: "raw-qr-secret-value" as never,
+    factorIdPresent: "yes" as never,
+    qrCodeSizeValid: 1 as never,
+  });
+  expect(JSON.parse(errors[0] ?? "")).toEqual({
+    diagnostic: "AUTH_MFA",
+    stage: "enroll",
+    classification: "enroll_qr_code_too_large",
+    reason: "qr_code_too_large",
+    factorIdPresent: true,
+    factorIdValid: true,
+    factorTypeTotp: true,
+    totpPresent: true,
+    qrCodePresent: true,
+    qrCodeFormatValid: true,
+    qrCodeSvgValid: false,
+    qrCodeSafe: false,
+    qrCodeSizeValid: false,
+    secretPresent: true,
+    secretFormatValid: true,
+  });
+  expect(JSON.parse(errors[1] ?? "")).toEqual({
+    diagnostic: "AUTH_MFA",
+    stage: "enroll",
+    classification: "enroll_qr_code_unsafe",
+  });
+  expect(errors.join("\n")).not.toContain("raw-qr-secret-value");
+  vi.restoreAllMocks();
+});
