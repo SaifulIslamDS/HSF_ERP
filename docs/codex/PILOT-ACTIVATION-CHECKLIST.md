@@ -36,11 +36,13 @@ never reach a browser bundle) and in the approved private roster source.
 | `HSF_COM_MIGRATION_DATABASE_URL` | migration job only | Direct TLS owner URL, never present in a runtime context      |
 | `NODE_EXTRA_CA_CERTS`            | web + API runtime  | Bundled public Supabase root CA path                          |
 
-Both runtime database URLs carry `sslmode=verify-full`; the bundled public CA is
-trusted through `NODE_EXTRA_CA_CERTS`, so no per-URL `sslrootcert` path is used.
-The web copy is `apps/web/public/certs/supabase-prod-ca-2021.crt`; the API copy
-is `infrastructure/certs/supabase-prod-ca-2021.crt` and is in the API
-`includedFiles`. Never fall back to `sslmode=require`.
+Both runtime database URLs carry `sslmode=verify-full` and must not include
+`sslrootcert`, `sslcert`, `sslkey` or other conflicting SSL parameters. The web
+copy is `apps/web/public/certs/supabase-prod-ca-2021.crt`; the API copy is
+`infrastructure/certs/supabase-prod-ca-2021.crt` and is in the API
+`includedFiles`. The server runtimes embed and pin this official root CA and
+pass explicit verified TLS options, so `NODE_EXTRA_CA_CERTS` is not required at
+runtime. Never fall back to `sslmode=require`.
 
 ## 2. Order of owner actions
 

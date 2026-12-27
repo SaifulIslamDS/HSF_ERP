@@ -17,7 +17,8 @@ function environment(): NodeJS.ProcessEnv {
     HSF_COM_ORGANIZATION_ID: "11111111-1111-4111-8111-111111111111",
     HSF_COM_UNIT_ID: "22222222-2222-4222-8222-222222222222",
     HSF_COM_LOCATION_ID: "33333333-3333-4333-8333-333333333333",
-    HSF_COM_API_DATABASE_URL: "postgresql://api:unused@127.0.0.1:1/unused",
+    HSF_COM_API_DATABASE_URL:
+      "postgresql://hsf_com_pilot_api.pphowjtlaoojobpnnjit:unused@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=verify-full",
   };
 }
 
@@ -39,6 +40,23 @@ it("requires the complete configuration and database target", () => {
 it("refuses the pilot outside the production runtime", () => {
   vi.stubEnv("NODE_ENV", "test");
   expect(() => createHostedComModule(environment())).toThrow(/production runtime/);
+});
+
+it("rejects insecure or conflicting database TLS configuration", () => {
+  vi.stubEnv("NODE_ENV", "production");
+  for (const query of [
+    "sslmode=require",
+    "sslmode=disable",
+    "",
+    "sslmode=verify-full&sslrootcert=x",
+  ]) {
+    const url =
+      "postgresql://hsf_com_pilot_api.pphowjtlaoojobpnnjit:unused@aws-1-ap-southeast-1.pooler.supabase.com:5432/postgres" +
+      (query ? "?" + query : "");
+    expect(() =>
+      createHostedComModule({ ...environment(), HSF_COM_API_DATABASE_URL: url }),
+    ).toThrow(/TLS configuration is invalid/);
+  }
 });
 
 it("registers the accepted COM surface for the validated pilot", () => {

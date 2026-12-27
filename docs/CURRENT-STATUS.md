@@ -2,7 +2,37 @@
 
 **Current version:** `v0.1.6`  
 **Stage:** Synthetic finance demonstration with role-based navigation; Functional Implementation Pending for all other modules and hosted release  
-**Last updated:** 24 December 2026
+**Last updated:** 27 December 2026
+
+## Explicit verified Supabase database TLS — 27 December 2026
+
+Live evidence on production commit `649dc89` showed `POST /auth/com/start`
+returning 503 with `{"diagnostic":"AUTH_START_DB_TLS","classification":"tls_certificate_untrusted"}`
+from two independent Netlify Function logs. Depending on a runtime
+`NODE_EXTRA_CA_CERTS` file path did not establish trust inside the packaged
+serverless runtime.
+
+- **Explicit verified TLS.** `packages/database/src/postgres-tls.ts` validates
+  that the hosted URL uses a Supabase database host and `sslmode=verify-full`,
+  rejects insecure or conflicting SSL parameters, removes only `sslmode` so
+  node-postgres cannot overwrite the explicit `ssl` object, and returns
+  `ssl: { ca, rejectUnauthorized: true }` with default hostname verification
+  preserved. All unrelated connection parameters remain intact.
+- **Pinned official CA.** The official Supabase Root 2021 CA is embedded in the
+  server bundle and verified at runtime by its pinned SHA-256 fingerprint,
+  CA flag, subject/issuer and signature. The repository copies match the same
+  `70072358…C2F3B7` file hash. Missing, invalid, non-CA and non-matching
+  certificates are rejected; a leaf certificate is never accepted as an anchor.
+- **Web and API.** `apps/web/src/lib/hosted-com.server.ts` and
+  `apps/api/src/hosted/module.ts` (same independently confirmed TLS defect)
+  pass explicit verified options to `PrismaPg`. The web start boundary keeps
+  the existing safe diagnostics and adds `AUTH_START_DB_TLS_READY` with
+  boolean-only `caLoaded`, `rejectUnauthorized` and `hostnameVerification`
+  values. No certificate contents, credentials, hosts or connection URLs are
+  logged.
+- **Unchanged boundaries.** Google allowlist, MFA/AAL2, RBAC, session, audit,
+  release, hosted records, Supabase settings, Netlify variables and visibility
+  are unchanged. No insecure TLS fallback was introduced.
 
 ## Google-only production sign-in — 24 December 2026
 

@@ -1,6 +1,6 @@
 import type { DynamicModule } from "@nestjs/common";
 import { readHostedComEnvironment } from "@hsf/auth/hosted-environment";
-import { PrismaPg, PrismaClient } from "@hsf/database/runtime";
+import { PrismaPg, PrismaClient, createSupabasePostgresOptions } from "@hsf/database/runtime";
 import { createComEnrollmentRosterReader } from "@hsf/database/com-flow-store";
 import { createComProfileStore } from "@hsf/database/com-profile-access";
 import { createLocalComApiModule } from "../modules/administration/local-com-staging.js";
@@ -19,9 +19,13 @@ export function createHostedComModule(env: NodeJS.ProcessEnv = process.env): Dyn
 
   const connectionString = env.HSF_COM_API_DATABASE_URL?.trim() ?? "";
   if (!connectionString) throw new Error("Institutional pilot database is not configured");
-  // TLS verification and the CA bundle travel in the connection string.
+  if (process.env.NODE_ENV !== "production") {
+    throw new Error("Hosted COM API requires the production runtime");
+  }
+  // Explicit verified TLS with the official Supabase root CA embedded in the
+  // backend runtime bundle, independent of NODE_EXTRA_CA_CERTS file presence.
   const client = new PrismaClient({
-    adapter: new PrismaPg({ connectionString, max: 5 }),
+    adapter: new PrismaPg(createSupabasePostgresOptions(connectionString, { max: 5 })),
   });
 
   const scope = {

@@ -65,3 +65,25 @@ test("the Netlify entry keeps health and gates the pilot behind its validated sw
   assert.match(entry, /catch/);
   assert.doesNotMatch(entry, /demo/i);
 });
+
+test("production server bundles embed the pinned official Supabase root CA", () => {
+  const pemMarker = "MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL";
+  const derFingerprint = "807025AD50D4ED219D2C9C7D299C004F824EB00CF7F65AFEF607D07B72E6CAFA";
+  const tlsModule = join(root, "packages/database/dist/postgres-tls.js");
+  assert.ok(existsSync(tlsModule), "compiled database TLS module is missing");
+  const tlsSource = readFileSync(tlsModule, "utf8");
+  assert.ok(tlsSource.includes(pemMarker), "compiled TLS module must embed the official root CA");
+  assert.ok(tlsSource.includes("Supabase Root 2021 CA"));
+  assert.ok(tlsSource.includes(derFingerprint));
+  assert.match(tlsSource, /rejectUnauthorized:\s*true/);
+
+  const hostedModule = readFileSync(join(dist, "hosted/module.js"), "utf8");
+  assert.match(hostedModule, /createSupabasePostgresOptions/);
+
+  const webServer = join(root, "apps/web/.next/server");
+  assert.ok(existsSync(webServer), "web production server output is missing");
+  const embedded = walk(webServer)
+    .filter((file) => file.endsWith(".js") || file.endsWith(".mjs"))
+    .some((file) => readFileSync(file, "utf8").includes(pemMarker));
+  assert.equal(embedded, true, "web server bundle must embed the official Supabase root CA");
+});

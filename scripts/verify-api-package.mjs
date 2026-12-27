@@ -49,6 +49,7 @@ const required = [
   "packages/auth/dist/hosted-environment.js",
   "packages/database/dist/com-profile-access.js",
   "packages/database/dist/com-flow-store.js",
+  "packages/database/dist/postgres-tls.js",
 ];
 for (const path of required) {
   assert.ok(existsSync(join(root, path)), "missing " + path);

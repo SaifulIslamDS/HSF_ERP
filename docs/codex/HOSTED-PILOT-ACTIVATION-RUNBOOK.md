@@ -296,8 +296,12 @@ contain the same lowercase address on both runtimes.
 The public Supabase root CA is bundled in the repository:
 `infrastructure/certs/supabase-prod-ca-2021.crt` (API `includedFiles`) and
 `apps/web/public/certs/supabase-prod-ca-2021.crt` (web runtime). Both have
-SHA-256 `70072358…C2F3B7`. Node trusts it through `NODE_EXTRA_CA_CERTS`, so the
-database URLs use `sslmode=verify-full` without `sslrootcert`.
+SHA-256 `70072358…C2F3B7`. The server runtimes now embed and verify this root CA
+and pass explicit `ssl: { ca, rejectUnauthorized: true }` options to `pg`, so
+verified TLS no longer depends on a runtime `NODE_EXTRA_CA_CERTS` file path.
+Database URLs must still carry `sslmode=verify-full`; insecure or conflicting
+SSL parameters are rejected. `NODE_EXTRA_CA_CERTS` may remain set but is not
+required for database trust.
 
 Set values in the Netlify UI (or a private env import); never paste secrets into
 chat, Git or logs. `hsferp` = frontend, `hsferp-api` = backend.

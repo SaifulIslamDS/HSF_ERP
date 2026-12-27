@@ -1,9 +1,10 @@
 import "server-only";
 import { readHostedComEnvironment, type HostedComEnvironment } from "@hsf/auth/hosted-environment";
-import { PrismaPg, PrismaClient } from "@hsf/database/runtime";
+import { PrismaPg, PrismaClient, createSupabasePostgresOptions } from "@hsf/database/runtime";
 import { createComEnrollmentRosterReader, createComFlowStore } from "@hsf/database/com-flow-store";
 import type { NextRequest, NextResponse } from "next/server";
 import { createLocalComWebHandler } from "./local-com-staging.server";
+import { logAuthStartDatabaseTls } from "./auth-start-diagnostics.server";
 
 /**
  * Institutional read-only pilot composition.
@@ -35,12 +36,18 @@ export function isHostedComEnabled(): boolean {
 }
 
 function database(): PrismaClient {
-  // TLS verification uses `sslmode=verify-full`; the CA is trusted through
-  // the runtime `NODE_EXTRA_CA_CERTS` bundle (or an explicit `sslrootcert`
-  // parameter), so no file path is read inside this module.
+  // Explicit verified TLS replaces connection-string SSL precedence. The
+  // official Supabase root CA is embedded in the server bundle, so runtime
+  // trust does not depend on a NODE_EXTRA_CA_CERTS file path.
   const connectionString = process.env.HSF_COM_WEB_DATABASE_URL?.trim() ?? "";
   if (!connectionString) throw new Error("Institutional pilot database is not configured");
-  return new PrismaClient({ adapter: new PrismaPg({ connectionString, max: 3 }) });
+  const options = createSupabasePostgresOptions(connectionString, { max: 3 });
+  logAuthStartDatabaseTls({
+    caLoaded: options.ssl.ca.length > 0,
+    rejectUnauthorized: options.ssl.rejectUnauthorized,
+    hostnameVerification: !Object.hasOwn(options.ssl, "checkServerIdentity"),
+  });
+  return new PrismaClient({ adapter: new PrismaPg(options) });
 }
 
 export function hostedComHandler(): HostedComHandler | null {

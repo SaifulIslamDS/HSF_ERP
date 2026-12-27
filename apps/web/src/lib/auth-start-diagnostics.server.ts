@@ -4,6 +4,7 @@ export const AUTH_START_DIAGNOSTICS = [
   "AUTH_START_CONFIG",
   "AUTH_START_DB_CONNECT",
   "AUTH_START_DB_TLS",
+  "AUTH_START_DB_TLS_READY",
   "AUTH_START_DB_PERMISSION",
   "AUTH_START_ROSTER_READ",
   "AUTH_START_ROSTER_PARSE",
@@ -103,6 +104,24 @@ export function logAuthStartSuccess(): void {
     JSON.stringify({
       diagnostic: "AUTH_START_SUCCESS",
       classification: "ok",
+    }),
+  );
+}
+
+export type AuthStartDatabaseTlsState = {
+  readonly caLoaded: boolean;
+  readonly rejectUnauthorized: boolean;
+  readonly hostnameVerification: boolean;
+};
+
+export function logAuthStartDatabaseTls(state: AuthStartDatabaseTlsState): void {
+  console.info(
+    JSON.stringify({
+      diagnostic: "AUTH_START_DB_TLS_READY",
+      classification: "ok",
+      caLoaded: state.caLoaded === true,
+      rejectUnauthorized: state.rejectUnauthorized === true,
+      hostnameVerification: state.hostnameVerification === true,
     }),
   );
 }

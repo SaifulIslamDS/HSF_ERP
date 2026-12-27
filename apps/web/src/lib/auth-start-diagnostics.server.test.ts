@@ -10,6 +10,7 @@ import {
   classifyRosterStageFailure,
   classifyUnexpectedStartFailure,
   logAuthStartFailure,
+  logAuthStartDatabaseTls,
   logAuthStartSuccess,
   validateStartCallbackLocation,
 } from "./auth-start-diagnostics.server";
@@ -42,7 +43,13 @@ function captureLogs() {
 }
 
 function parseLog(line: string) {
-  return JSON.parse(line) as { diagnostic: string; classification: string };
+  return JSON.parse(line) as {
+    diagnostic: string;
+    classification: string;
+    caLoaded?: boolean;
+    rejectUnauthorized?: boolean;
+    hostnameVerification?: boolean;
+  };
 }
 
 function tlsError(reason = "self-signed certificate in certificate chain") {
@@ -78,7 +85,11 @@ function expectSafeLogs(lines: string[], allowed: readonly string[]) {
     expect(line).not.toContain("secret-user");
     expect(line).not.toContain(syntheticEmail);
     const parsed = parseLog(line);
-    expect(Object.keys(parsed).sort()).toEqual(["classification", "diagnostic"]);
+    expect(Object.keys(parsed).sort()).toEqual(
+      parsed.diagnostic === "AUTH_START_DB_TLS_READY"
+        ? ["caLoaded", "classification", "diagnostic", "hostnameVerification", "rejectUnauthorized"]
+        : ["classification", "diagnostic"],
+    );
     expect(allowed).toContain(parsed.diagnostic);
   }
 }
@@ -87,6 +98,7 @@ const allowedDiagnostics = [
   "AUTH_START_CONFIG",
   "AUTH_START_DB_CONNECT",
   "AUTH_START_DB_TLS",
+  "AUTH_START_DB_TLS_READY",
   "AUTH_START_DB_PERMISSION",
   "AUTH_START_ROSTER_READ",
   "AUTH_START_ROSTER_PARSE",
@@ -112,6 +124,53 @@ describe("OAuth start diagnostics", () => {
       classification: "ok",
     });
     expectSafeLogs([...errors, ...infos], allowedDiagnostics);
+  });
+
+  it("emits boolean-only TLS readiness diagnostics without raw configuration", () => {
+    const { infos } = captureLogs();
+    logAuthStartDatabaseTls({
+      caLoaded: true,
+      rejectUnauthorized: true,
+      hostnameVerification: true,
+    });
+    logAuthStartDatabaseTls({
+      caLoaded: "CANARY-secret@example.invalid" as unknown as boolean,
+      rejectUnauthorized: false,
+      hostnameVerification: "https://secret-host.invalid" as unknown as boolean,
+    });
+    const lines = infos.map(parseLog);
+    expect(lines[0]).toEqual({
+      diagnostic: "AUTH_START_DB_TLS_READY",
+      classification: "ok",
+      caLoaded: true,
+      rejectUnauthorized: true,
+      hostnameVerification: true,
+    });
+    expect(lines[1]).toEqual({
+      diagnostic: "AUTH_START_DB_TLS_READY",
+      classification: "ok",
+      caLoaded: false,
+      rejectUnauthorized: false,
+      hostnameVerification: false,
+    });
+    for (const line of infos) {
+      expect(line).not.toContain(canary);
+      expect(line).not.toContain("secret-host");
+      expect(line).not.toContain("https://");
+      expect(line).not.toContain("BEGIN CERTIFICATE");
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      expect(Object.keys(parsed).sort()).toEqual([
+        "caLoaded",
+        "classification",
+        "diagnostic",
+        "hostnameVerification",
+        "rejectUnauthorized",
+      ]);
+      expect(typeof parsed.caLoaded).toBe("boolean");
+      expect(typeof parsed.rejectUnauthorized).toBe("boolean");
+      expect(typeof parsed.hostnameVerification).toBe("boolean");
+    }
+    expectSafeLogs(infos, allowedDiagnostics);
   });
 
   it("classifies database failures without exposing raw error data", () => {
