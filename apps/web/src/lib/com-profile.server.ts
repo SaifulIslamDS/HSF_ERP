@@ -4,10 +4,14 @@ import {
   hasOAuthAuthentication,
   parseGoogleEmailAllowlist,
 } from "@hsf/auth/google-admission";
-import { providerSession, type CompletionEvidence } from "@hsf/auth/session-trust";
+import {
+  providerSession,
+  sessionProofHeader,
+  uuid,
+  type CompletionEvidence,
+} from "@hsf/auth/session-trust";
 import { synchronizedGoogleRoster, type ReadEnrollmentRoster } from "@hsf/auth/com-integration";
 import type { createEs256Verifier } from "@hsf/auth/es256";
-import { sessionProofHeader } from "@hsf/auth/session-trust";
 import {
   combineChunks,
   createServerClient,
@@ -16,6 +20,7 @@ import {
 } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { classifyProviderStartError, logAuthStartFailure } from "./auth-start-diagnostics.server";
+import type { AuthMfaFailureClassification } from "./auth-mfa-diagnostics.server";
 
 export const comProfilePath = "/administration/organization-profile";
 export const comCallbackPath = "/auth/com/callback";
@@ -68,6 +73,111 @@ function redirectTo(location: string): Response {
 function reject(status: number): Response {
   return new Response(null, { status, headers: authHeaders });
 }
+
+type MfaFailure = {
+  readonly classification: AuthMfaFailureClassification;
+  readonly unavailable: boolean;
+};
+
+function mfaErrorDetails(error: unknown) {
+  if (error === null || typeof error !== "object" || Array.isArray(error)) {
+    return { code: undefined, status: undefined, name: undefined };
+  }
+  const record = error as Record<string, unknown>;
+  return {
+    code:
+      typeof record.code === "string"
+        ? record.code
+        : typeof record.error_code === "string"
+          ? record.error_code
+          : undefined,
+    status: typeof record.status === "number" ? record.status : undefined,
+    name: typeof record.name === "string" ? record.name : undefined,
+  };
+}
+
+function classifyMfaFailure(error: unknown, stage: "factors" | "enroll" | "verify"): MfaFailure {
+  const { code, status, name } = mfaErrorDetails(error);
+  if (code === "mfa_totp_enroll_not_enabled") {
+    return { classification: "totp_enroll_disabled", unavailable: true };
+  }
+  if (code === "mfa_totp_verify_not_enabled") {
+    return { classification: "totp_verify_disabled", unavailable: true };
+  }
+  if (code === "insufficient_aal") {
+    return { classification: "insufficient_aal", unavailable: true };
+  }
+  if (code === "mfa_factor_name_conflict" || code === "too_many_enrolled_mfa_factors") {
+    return { classification: "factor_conflict", unavailable: true };
+  }
+  if (
+    name === "AuthSessionMissingError" ||
+    code === "session_not_found" ||
+    code === "session_expired" ||
+    code === "bad_jwt"
+  ) {
+    return { classification: "session_missing", unavailable: false };
+  }
+  if (
+    code === "mfa_verification_failed" ||
+    code === "mfa_verification_rejected" ||
+    code === "mfa_challenge_expired" ||
+    code === "mfa_ip_address_mismatch" ||
+    code === "mfa_factor_not_found" ||
+    code === "webauthn_challenge_expired"
+  ) {
+    return { classification: "verification_failed", unavailable: false };
+  }
+  if (code === "over_request_rate_limit" || status === 429) {
+    return { classification: "rate_limited", unavailable: true };
+  }
+  if (status === 403) return { classification: "provider_forbidden", unavailable: true };
+  if (status === undefined || status === 0 || status >= 500) {
+    return { classification: "provider_error", unavailable: true };
+  }
+  if (stage === "verify" && (status === 400 || status === 401 || status === 422)) {
+    return { classification: "verification_failed", unavailable: false };
+  }
+  return { classification: "provider_error", unavailable: true };
+}
+
+type TotpFactorState =
+  | {
+      readonly state: "ok";
+      readonly verifiedIds: string[];
+      readonly unverifiedIds: string[];
+    }
+  | { readonly state: "failed"; readonly failure: MfaFailure };
+
+type TotpEnrollmentStart =
+  | {
+      readonly state: "enrolled";
+      readonly factorId: string;
+      readonly qrCode: string;
+      readonly secret: string;
+    }
+  | { readonly state: "existing" }
+  | { readonly state: "pending"; readonly factorId: string }
+  | { readonly state: "failed"; readonly failure: MfaFailure };
+
+type TotpRestartResult =
+  | { readonly state: "restarted" }
+  | { readonly state: "existing" }
+  | { readonly state: "failed"; readonly failure: MfaFailure };
+
+type VerifiedComSession = {
+  readonly providerSessionId: string;
+  readonly assurance: "aal1" | "aal2";
+  readonly issuer: string;
+  readonly subject: string;
+  readonly expiresAt?: number;
+  readonly token: string;
+};
+
+type MfaCompletion = {
+  readonly session: VerifiedComSession | null;
+  readonly failure: MfaFailure | null;
+};
 
 export function createComAccess(
   config: ComStagingConfig,
@@ -335,6 +445,118 @@ export function createSupabaseComAccess(
     return error || !data.session ? null : verifiedSession(data.session.access_token, admit);
   }
 
+  async function listTotpFactors(): Promise<TotpFactorState> {
+    const { data, error } = await auth.mfa.listFactors();
+    if (error || !data) {
+      return { state: "failed", failure: classifyMfaFailure(error, "factors") };
+    }
+    const all = data.all ?? [];
+    const totp = all.filter((factor) => factor.factor_type === "totp");
+    return {
+      state: "ok",
+      verifiedIds: totp.filter((factor) => factor.status === "verified").map((factor) => factor.id),
+      unverifiedIds: totp
+        .filter((factor) => factor.status === "unverified")
+        .map((factor) => factor.id),
+    };
+  }
+
+  function validatedTotpEnrollment(
+    data: unknown,
+  ): { ok: true; factorId: string; qrCode: string; secret: string } | { ok: false } {
+    if (data === null || typeof data !== "object" || Array.isArray(data)) return { ok: false };
+    const record = data as Record<string, unknown>;
+    const totp =
+      record.totp !== null && typeof record.totp === "object" && !Array.isArray(record.totp)
+        ? (record.totp as Record<string, unknown>)
+        : null;
+    const qrCode = typeof totp?.qr_code === "string" ? totp.qr_code : "";
+    const secret = typeof totp?.secret === "string" ? totp.secret.trim() : "";
+    const factorId = typeof record.id === "string" ? record.id : "";
+    if (
+      record.type !== "totp" ||
+      !uuid.test(factorId) ||
+      !/^data:image\/svg\+xml(?:;utf-8|;base64),/.test(qrCode) ||
+      qrCode.length > 131_072 ||
+      secret.length < 16 ||
+      secret.length > 128 ||
+      !/^[A-Z2-7]+=*$/i.test(secret)
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, factorId, qrCode, secret };
+  }
+
+  async function beginTotpEnrollment(): Promise<TotpEnrollmentStart> {
+    const factors = await listTotpFactors();
+    if (factors.state === "failed") return factors;
+    if (factors.verifiedIds.length > 0) return { state: "existing" };
+    const pending = factors.unverifiedIds[0];
+    if (pending) return { state: "pending", factorId: pending };
+    const { data, error } = await auth.mfa.enroll({
+      factorType: "totp",
+      issuer: "HSF ERP",
+    });
+    if (error || !data) {
+      return { state: "failed", failure: classifyMfaFailure(error, "enroll") };
+    }
+    const validated = validatedTotpEnrollment(data);
+    if (!validated.ok) {
+      return {
+        state: "failed",
+        failure: { classification: "provider_error", unavailable: true },
+      };
+    }
+    const after = await listTotpFactors();
+    if (after.state === "failed") {
+      await auth.mfa.unenroll({ factorId: validated.factorId });
+      return after;
+    }
+    if (after.verifiedIds.length > 0) {
+      // A concurrent verification completed. Never expose a new factor to an
+      // already verified account and never remove the verified factor.
+      await auth.mfa.unenroll({ factorId: validated.factorId });
+      return { state: "existing" };
+    }
+    return { state: "enrolled", ...validated };
+  }
+
+  async function restartTotpEnrollment(factorId: string | null): Promise<TotpRestartResult> {
+    const factors = await listTotpFactors();
+    if (factors.state === "failed") return factors;
+    if (factors.verifiedIds.length > 0) return { state: "existing" };
+    const targets = factorId
+      ? factors.unverifiedIds.filter((candidate) => candidate === factorId)
+      : factors.unverifiedIds;
+    for (const target of targets) {
+      const fresh = await listTotpFactors();
+      if (fresh.state === "failed") return fresh;
+      if (fresh.verifiedIds.length > 0) return { state: "existing" };
+      if (!fresh.unverifiedIds.includes(target)) continue;
+      const { error } = await auth.mfa.unenroll({ factorId: target });
+      if (error && mfaErrorDetails(error).code !== "mfa_factor_not_found") {
+        return { state: "failed", failure: classifyMfaFailure(error, "enroll") };
+      }
+    }
+    return { state: "restarted" };
+  }
+
+  async function completeMfa(factorId: string, code: string): Promise<MfaCompletion> {
+    try {
+      const { data, error } = await auth.mfa.challengeAndVerify({ factorId, code });
+      if (error || !data) {
+        return { session: null, failure: classifyMfaFailure(error, "verify") };
+      }
+      const session = await verifiedSession(data.access_token, true);
+      return {
+        session,
+        failure: session ? null : { classification: "verification_failed", unavailable: false },
+      };
+    } catch (error) {
+      return { session: null, failure: classifyMfaFailure(error, "verify") };
+    }
+  }
+
   let exchanged: Awaited<ReturnType<typeof verifiedSession>> = null;
   const access = createComAccess(
     config,
@@ -400,14 +622,10 @@ export function createSupabaseComAccess(
     ...access,
     currentSession,
     exchangedSession: () => exchanged,
-    async findTotpFactor() {
-      const { data, error } = await auth.mfa.listFactors();
-      return error ? null : (data.totp.find((factor) => factor.status === "verified")?.id ?? null);
-    },
-    async completeMfa(factorId: string, code: string) {
-      const { data, error } = await auth.mfa.challengeAndVerify({ factorId, code });
-      return error || !data ? null : verifiedSession(data.access_token, true);
-    },
+    listTotpFactors,
+    beginTotpEnrollment,
+    restartTotpEnrollment,
+    completeMfa,
   };
 }
 

@@ -44,7 +44,14 @@ import {
   logAuthStartSuccess,
   validateStartCallbackLocation,
 } from "./auth-start-diagnostics.server";
-import { erpEntryLoading, renderErpEntry, type ErpEntryState } from "./erp-entry";
+import {
+  erpEntryLoading,
+  renderErpEntry,
+  type ErpEntryState,
+  type ErpMfaEnrollment,
+  type ErpMfaPending,
+} from "./erp-entry";
+import { logAuthMfaFailure } from "./auth-mfa-diagnostics.server";
 
 const startPath = "/auth/com/start";
 const logoutPath = "/auth/com/logout";
@@ -113,7 +120,12 @@ function callbackFlowId(pkceId: string) {
     .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
 
-async function mfaInput(request: NextRequest, operational: boolean) {
+type MfaInput =
+  | { readonly action: "verify"; readonly code: string; readonly factorId: string | null }
+  | { readonly action: "start"; readonly code: null; readonly factorId: null }
+  | { readonly action: "restart"; readonly code: null; readonly factorId: string | null };
+
+async function mfaInput(request: NextRequest, operational: boolean): Promise<MfaInput | null> {
   const type = request.headers.get("content-type")?.split(";")[0];
   if (type !== (operational ? "application/x-www-form-urlencoded" : "application/json"))
     return null;
@@ -121,8 +133,24 @@ async function mfaInput(request: NextRequest, operational: boolean) {
   if (text.length > 256) return null;
   if (operational) {
     const form = new URLSearchParams(text);
-    const [code, duplicate] = form.getAll("code");
-    return code && !duplicate && /^[0-9]{6}$/.test(code) ? { code, factorId: null } : null;
+    const [actionValue, duplicateAction] = form.getAll("action");
+    if (duplicateAction) return null;
+    const action = actionValue ?? "verify";
+    if (action !== "verify" && action !== "start" && action !== "restart") return null;
+    const [code, duplicateCode] = form.getAll("code");
+    const [factorId, duplicateFactor] = form.getAll("factorId");
+    if (duplicateFactor) return null;
+    if (factorId !== undefined && (!factorId || !uuid.test(factorId))) return null;
+    if (action === "start") {
+      if (code !== undefined || duplicateCode || factorId !== undefined) return null;
+      return { action: "start", code: null, factorId: null };
+    }
+    if (action === "restart") {
+      if (code !== undefined || duplicateCode || factorId === undefined) return null;
+      return { action: "restart", code: null, factorId };
+    }
+    if (!code || duplicateCode || !/^[0-9]{6}$/.test(code)) return null;
+    return { action: "verify", code, factorId: factorId ?? null };
   }
   let payload: unknown;
   try {
@@ -141,21 +169,29 @@ async function mfaInput(request: NextRequest, operational: boolean) {
     !/^[0-9]{6}$/.test(payload.code)
   )
     return null;
-  return { factorId: payload.factorId, code: payload.code };
+  return { action: "verify", factorId: payload.factorId, code: payload.code };
 }
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function entry(state: ErpEntryState, status: number) {
-  return new NextResponse(renderErpEntry(state), {
+function entry(
+  state: ErpEntryState,
+  status: number,
+  enrollment?: ErpMfaEnrollment,
+  pending?: ErpMfaPending,
+) {
+  const imageSource = state === "mfa-enroll" ? "img-src 'self' data:" : "img-src 'self'";
+  return new NextResponse(renderErpEntry(state, enrollment, pending), {
     status,
     headers: {
       ...authHeaders,
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-" +
+        "default-src 'none'; style-src 'unsafe-inline'; " +
+        imageSource +
+        "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-" +
         loadingHash +
         "'",
     },
@@ -499,19 +535,73 @@ export function createLocalComWebHandler(
           if (path === mfaPath) {
             if (integration && request.method === "GET") {
               const initial = await access.currentSession();
-              return initial?.assurance === "aal1" &&
-                flowId &&
-                uuid.test(flowId) &&
-                browser &&
-                uuid.test(browser)
-                ? entry("mfa", 200)
-                : entry("denied", 401);
+              if (
+                initial?.assurance !== "aal1" ||
+                !flowId ||
+                !uuid.test(flowId) ||
+                !browser ||
+                !uuid.test(browser)
+              ) {
+                return entry("denied", 401);
+              }
+              const factors = await access.listTotpFactors();
+              if (factors.state !== "ok") {
+                if (factors.failure.unavailable) {
+                  logAuthMfaFailure("factors", factors.failure.classification);
+                }
+                return factors.failure.unavailable
+                  ? entry("unavailable", 503)
+                  : entry("denied", 401);
+              }
+              if (factors.verifiedIds.length > 0) return entry("mfa", 200);
+              const pendingFactorId = factors.unverifiedIds[0];
+              if (pendingFactorId) {
+                return entry("mfa-pending", 200, undefined, { factorId: pendingFactorId });
+              }
+              return entry("mfa-setup", 200);
             }
             const input = await mfaInput(request, !!integration);
             if (!input) return reject(400);
             if (integration) {
               if (!flowId || !uuid.test(flowId) || !browser || !uuid.test(browser))
                 return reject(401);
+              if (input.action === "start" || input.action === "restart") {
+                const initial = await access.currentSession();
+                if (!initial || initial.assurance !== "aal1") return reject(401);
+                if (input.action === "start") {
+                  const enrollment = await access.beginTotpEnrollment();
+                  if (enrollment.state === "failed") {
+                    if (enrollment.failure.unavailable) {
+                      logAuthMfaFailure("enroll", enrollment.failure.classification);
+                    }
+                    return enrollment.failure.unavailable
+                      ? entry("unavailable", 503)
+                      : entry("denied", 401);
+                  }
+                  if (enrollment.state === "existing") return entry("mfa", 200);
+                  if (enrollment.state === "pending") {
+                    return entry("mfa-pending", 200, undefined, {
+                      factorId: enrollment.factorId,
+                    });
+                  }
+                  return entry("mfa-enroll", 200, {
+                    factorId: enrollment.factorId,
+                    qrCode: enrollment.qrCode,
+                    secret: enrollment.secret,
+                  });
+                }
+                const restarted = await access.restartTotpEnrollment(input.factorId);
+                if (restarted.state === "failed") {
+                  if (restarted.failure.unavailable) {
+                    logAuthMfaFailure("enroll", restarted.failure.classification);
+                  }
+                  return restarted.failure.unavailable
+                    ? entry("unavailable", 503)
+                    : entry("denied", 401);
+                }
+                if (restarted.state === "existing") return entry("mfa", 200);
+                return entry("mfa-setup", 200);
+              }
               const claimed = await integration.flowStore.consume(flowKey(flowId, "mfa", browser));
               const initial = await access.currentSession();
               if (
@@ -522,17 +612,32 @@ export function createLocalComWebHandler(
                 !sameSession(claimed.identity, initial)
               )
                 return reject(401);
-              const factorId = await access.findTotpFactor();
-              if (!factorId || !uuid.test(factorId)) return reject(401);
-              const verified = await access.completeMfa(factorId, input.code);
+              const factors = await access.listTotpFactors();
+              if (factors.state !== "ok") {
+                if (factors.failure.unavailable) {
+                  logAuthMfaFailure("factors", factors.failure.classification);
+                }
+                return reject(factors.failure.unavailable ? 503 : 401);
+              }
+              const allowedFactorIds =
+                factors.verifiedIds.length > 0 ? factors.verifiedIds : factors.unverifiedIds;
+              const factorId =
+                input.factorId ?? factors.verifiedIds[0] ?? factors.unverifiedIds[0] ?? null;
+              if (!factorId || !allowedFactorIds.includes(factorId)) return reject(401);
+              const completion = await access.completeMfa(factorId, input.code);
+              if (completion.failure?.unavailable) {
+                logAuthMfaFailure("verify", completion.failure.classification);
+              }
               if (
-                verified?.assurance !== "aal2" ||
-                !sameSession(claimed.identity, verified) ||
+                !completion.session ||
+                completion.session.assurance !== "aal2" ||
+                !sameSession(claimed.identity, completion.session) ||
                 claimed.expiresAt <= Date.now()
               )
-                return reject(401);
-              return finish(verified, claimed);
+                return reject(completion.failure?.unavailable ? 503 : 401);
+              return finish(completion.session, claimed);
             }
+            if (input.action !== "verify") return reject(400);
             const flow = flowId ? legacyPending?.get(flowId) : undefined;
             if (
               !flowId ||
@@ -546,17 +651,17 @@ export function createLocalComWebHandler(
             try {
               const initial = await access.currentSession();
               if (!initial || !sameSession(flow.binding, initial)) return reject(401);
-              const verified = await access.completeMfa(input.factorId, input.code);
+              const completion = await access.completeMfa(input.factorId, input.code);
               if (
-                !verified ||
-                verified.assurance !== "aal2" ||
-                !sameSession(flow.binding, verified) ||
+                !completion.session ||
+                completion.session.assurance !== "aal2" ||
+                !sameSession(flow.binding, completion.session) ||
                 legacyPending?.get(flowId) !== flow ||
                 flow.expiresAt <= Date.now()
               )
-                return reject(401);
+                return reject(completion.failure?.unavailable ? 503 : 401);
               legacyPending?.delete(flowId);
-              const result = await callApi("issue", verified.token, flowId);
+              const result = await callApi("issue", completion.session.token, flowId);
               return result === 204 ? redirect(web + comProfilePath) : reject(result);
             } finally {
               flow.busy = false;
@@ -622,6 +727,15 @@ export function createLocalComWebHandler(
       }
       if (path === comCallbackPath || path === mfaPath) {
         if (integration && path === mfaPath && request.method === "GET") return response;
+        if (
+          integration &&
+          path === mfaPath &&
+          request.method === "POST" &&
+          (response.status === 200 || response.status === 503) &&
+          response.headers.get("content-type")?.startsWith("text/html")
+        ) {
+          return response;
+        }
         if (integration && response.status !== 303) {
           const denied = entry(response.status === 503 ? "unavailable" : "denied", response.status);
           if (path === mfaPath)
