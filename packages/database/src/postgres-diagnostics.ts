@@ -71,11 +71,14 @@ export type LocalConnectionDiagnostic = SafeConnectionSummary & {
   passwordMatchesPrompted: boolean;
 };
 
+export const DIAG_PRISMA_IDENTITY_SQL =
+  "SELECT current_user::text AS current_user, current_database()::text AS current_database";
+
 export type DriverComparisonResult = {
   diagnostic: "HSF_DB_DIAG_DRIVER";
   method: "explicit_fields" | "connection_string" | "prisma_adapter" | "hosted_roster_read";
   succeeded: boolean;
-  authenticated: boolean;
+  authenticated: boolean | null;
   queryExecuted: boolean;
   loginRejected: boolean;
   queryFailed: boolean;
@@ -117,6 +120,7 @@ const SAFE_SQLSTATES = new Set([
   "42501",
   "3D000",
   "42P01",
+  "42703",
   "42883",
   "3F000",
   "53300",
@@ -137,7 +141,26 @@ const SAFE_CAUSE_KINDS = new Set([
   "ConnectionClosed",
   "TooManyConnections",
   "DatabaseDoesNotExist",
+  "ColumnNotFound",
+  "TableDoesNotExist",
+  "UnsupportedNativeDataType",
+  "LengthMismatch",
+  "ValueOutOfRange",
+  "InvalidInputValue",
+  "UniqueConstraintViolation",
+  "NullConstraintViolation",
+  "ForeignKeyConstraintViolation",
+  "TransactionWriteConflict",
+  "DatabaseAlreadyExists",
   "postgres",
+]);
+const POST_AUTH_CLASSIFICATIONS = new Set([
+  "insufficient_privilege",
+  "database_object_unavailable",
+  "column_not_found",
+  "table_not_found",
+  "query_failed",
+  "unsupported_column_type",
 ]);
 const QUOTED_PATTERN = /^["'`]|["'`]$/;
 
@@ -456,7 +479,9 @@ function classifySqlState(
   if (code === "28P01") return { classification: "authentication_failed", sqlstate: allowed };
   if (code === "28000") return { classification: "access_denied", sqlstate: allowed };
   if (code === "42501") return { classification: "insufficient_privilege", sqlstate: allowed };
-  if (code === "42P01" || code === "42883" || code === "3F000") {
+  if (code === "42P01") return { classification: "table_not_found", sqlstate: allowed };
+  if (code === "42703") return { classification: "column_not_found", sqlstate: allowed };
+  if (code === "42883" || code === "3F000") {
     return { classification: "database_object_unavailable", sqlstate: allowed };
   }
   if (code === "3D000") return { classification: "database_not_found", sqlstate: allowed };
@@ -477,6 +502,7 @@ function safeFailure(error: unknown): SafeFailure {
   if (cause) {
     const kind = readString(cause, "kind");
     const allowedCauseKind = kind && SAFE_CAUSE_KINDS.has(kind) ? kind : undefined;
+    const causeCode = readString(cause, "originalCode") ?? readString(cause, "code");
     if (kind === "AuthenticationFailed") {
       return {
         classification: "authentication_failed",
@@ -507,15 +533,51 @@ function safeFailure(error: unknown): SafeFailure {
     if (kind === "ConnectionClosed") return { classification: "connection_closed" };
     if (kind === "TooManyConnections") return { classification: "too_many_connections" };
     if (kind === "DatabaseDoesNotExist") return { classification: "database_not_found" };
-    if (kind === "postgres") {
-      const mapped = classifySqlState(readString(cause, "code"));
-      if (mapped) {
-        return {
-          ...mapped,
-          ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
-        };
-      }
+    if (kind === "ColumnNotFound") {
+      const mapped = classifySqlState(causeCode ?? "42703");
+      return {
+        classification: "column_not_found",
+        ...(mapped?.sqlstate ? { sqlstate: mapped.sqlstate } : {}),
+        ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
+      };
     }
+    if (kind === "TableDoesNotExist") {
+      const mapped = classifySqlState(causeCode ?? "42P01");
+      return {
+        classification: "table_not_found",
+        ...(mapped?.sqlstate ? { sqlstate: mapped.sqlstate } : {}),
+        ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
+      };
+    }
+    if (kind === "UnsupportedNativeDataType") {
+      return {
+        classification: "unsupported_column_type",
+        ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
+      };
+    }
+    if (
+      kind === "LengthMismatch" ||
+      kind === "ValueOutOfRange" ||
+      kind === "InvalidInputValue" ||
+      kind === "UniqueConstraintViolation" ||
+      kind === "NullConstraintViolation" ||
+      kind === "ForeignKeyConstraintViolation" ||
+      kind === "TransactionWriteConflict" ||
+      kind === "DatabaseAlreadyExists"
+    ) {
+      return {
+        classification: "query_failed",
+        ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
+      };
+    }
+    if (kind === "postgres") {
+      const mapped = classifySqlState(causeCode);
+      return {
+        ...(mapped ?? { classification: "query_failed" }),
+        ...(allowedCauseKind ? { causeKind: allowedCauseKind } : {}),
+      };
+    }
+    if (kind) return { classification: "adapter_error" };
   }
   const top = asRecord(error);
   const topCode = readString(top, "code");
@@ -579,6 +641,27 @@ function isConnectionPhaseFailure(classification: string): boolean {
   );
 }
 
+export type PrismaDiagnosticFailure = SafeFailure & {
+  loginRejected: boolean;
+  queryFailed: boolean;
+  connectionPhase: boolean;
+  authenticated: boolean | null;
+};
+
+export function classifyPrismaDiagnosticFailure(error: unknown): PrismaDiagnosticFailure {
+  const failure = safeFailure(error);
+  const loginRejected = isLoginRejection(failure.classification);
+  const connectionPhase = isConnectionPhaseFailure(failure.classification);
+  const postAuthQueryFailure = POST_AUTH_CLASSIFICATIONS.has(failure.classification);
+  return {
+    ...failure,
+    loginRejected,
+    queryFailed: postAuthQueryFailure,
+    connectionPhase,
+    authenticated: loginRejected || connectionPhase ? false : postAuthQueryFailure ? true : null,
+  };
+}
+
 async function runPgQuery(
   method: "explicit_fields" | "connection_string",
   config: ConstructorParameters<typeof PgClient>[0],
@@ -588,9 +671,7 @@ async function runPgQuery(
   try {
     await client.connect();
     connected = true;
-    const result = await client.query(
-      "SELECT current_user::text AS current_user, current_database()::text AS current_database",
-    );
+    const result = await client.query(DIAG_PRISMA_IDENTITY_SQL);
     const row = result.rows[0] as
       { current_user?: unknown; current_database?: unknown } | undefined;
     return {
@@ -637,9 +718,10 @@ async function runPgQuery(
 
 async function runPrismaQuery(prisma: PrismaClient): Promise<DriverComparisonResult> {
   try {
-    const rows = await prisma.$queryRaw<
-      Array<{ current_user?: unknown; current_database?: unknown }>
-    >`SELECT current_user::text AS current_user, current_database::text AS current_database`;
+    const rows =
+      await prisma.$queryRawUnsafe<Array<{ current_user?: unknown; current_database?: unknown }>>(
+        DIAG_PRISMA_IDENTITY_SQL,
+      );
     const row = rows[0];
     return {
       diagnostic: "HSF_DB_DIAG_DRIVER",
@@ -657,24 +739,17 @@ async function runPrismaQuery(prisma: PrismaClient): Promise<DriverComparisonRes
       classification: "ok",
     };
   } catch (error) {
-    const failure = safeFailure(error);
-    const loginRejected = isLoginRejection(failure.classification);
-    const queryFailed =
-      !loginRejected &&
-      (failure.causeKind === "postgres" ||
-        failure.classification === "insufficient_privilege" ||
-        failure.classification === "database_object_unavailable" ||
-        failure.classification === "query_failed");
+    const failure = classifyPrismaDiagnosticFailure(error);
     return {
       diagnostic: "HSF_DB_DIAG_DRIVER",
       method: "prisma_adapter",
       succeeded: false,
-      authenticated: !loginRejected && !isConnectionPhaseFailure(failure.classification),
+      authenticated: failure.authenticated,
       queryExecuted: false,
-      loginRejected,
-      queryFailed,
+      loginRejected: failure.loginRejected,
+      queryFailed: failure.queryFailed,
       wrappedByPrisma: true,
-      failureStage: isConnectionPhaseFailure(failure.classification) ? "connect" : "query",
+      failureStage: failure.connectionPhase ? "connect" : "query",
       currentUserMatches: null,
       currentDatabaseMatches: null,
       rowPresent: null,
@@ -709,24 +784,17 @@ async function runRosterRead(
       classification: "ok",
     };
   } catch (error) {
-    const failure = safeFailure(error);
-    const loginRejected = isLoginRejection(failure.classification);
-    const queryFailed =
-      !loginRejected &&
-      (failure.causeKind === "postgres" ||
-        failure.classification === "insufficient_privilege" ||
-        failure.classification === "database_object_unavailable" ||
-        failure.classification === "query_failed");
+    const failure = classifyPrismaDiagnosticFailure(error);
     return {
       diagnostic: "HSF_DB_DIAG_DRIVER",
       method: "hosted_roster_read",
       succeeded: false,
-      authenticated: !loginRejected && !isConnectionPhaseFailure(failure.classification),
+      authenticated: failure.authenticated,
       queryExecuted: false,
-      loginRejected,
-      queryFailed,
+      loginRejected: failure.loginRejected,
+      queryFailed: failure.queryFailed,
       wrappedByPrisma: true,
-      failureStage: isConnectionPhaseFailure(failure.classification) ? "connect" : "query",
+      failureStage: failure.connectionPhase ? "connect" : "query",
       currentUserMatches: null,
       currentDatabaseMatches: null,
       rowPresent: null,
@@ -784,7 +852,7 @@ export async function runHostedDatabaseIsolation(
   try {
     const prismaResult = await runPrismaQuery(prisma);
     results.push(prismaResult);
-    if (prismaResult.succeeded || prismaResult.queryFailed) {
+    if (!prismaResult.loginRejected && !isConnectionPhaseFailure(prismaResult.classification)) {
       results.push(await runRosterRead(prisma, environment, role));
     }
   } finally {

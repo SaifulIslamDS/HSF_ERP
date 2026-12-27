@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  DIAG_PRISMA_IDENTITY_SQL,
   HOSTED_WEB_DIAG_ENVIRONMENT,
   HOSTED_WEB_DIAG_EXPECTED,
+  classifyPrismaDiagnosticFailure,
   createHostedDiagnosticVerificationMaterial,
   evaluateHostedDiagnosticSecrets,
   evaluateLocalHostedConnection,
@@ -31,6 +33,120 @@ function safeStringified(value: unknown) {
 }
 
 describe("temporary hosted database authentication diagnostics", () => {
+  it("uses explicit text casts and calls current_database as a function", () => {
+    expect(DIAG_PRISMA_IDENTITY_SQL).toBe(
+      "SELECT current_user::text AS current_user, current_database()::text AS current_database",
+    );
+    expect(DIAG_PRISMA_IDENTITY_SQL).toContain("current_database()::text");
+    expect(DIAG_PRISMA_IDENTITY_SQL).not.toContain("current_database::text");
+  });
+
+  it("classifies Prisma column, adapter, unsupported-type and auth failures safely", () => {
+    const prismaError = (cause: Record<string, unknown>) => ({
+      name: "PrismaClientKnownRequestError",
+      code: "P2010",
+      message: "Raw query failed with hidden text",
+      meta: { driverAdapterError: { name: "DriverAdapterError", cause } },
+    });
+
+    const column = classifyPrismaDiagnosticFailure(
+      prismaError({
+        kind: "ColumnNotFound",
+        originalCode: "42703",
+        originalMessage: "column hidden_column does not exist",
+        column: "hidden_column",
+      }),
+    );
+    expect(column).toMatchObject({
+      classification: "column_not_found",
+      sqlstate: "42703",
+      causeKind: "ColumnNotFound",
+      loginRejected: false,
+      queryFailed: true,
+      connectionPhase: false,
+      authenticated: true,
+    });
+    const columnText = safeStringified(column);
+    expect(columnText).not.toContain("hidden_column");
+    expect(columnText).not.toContain("Raw query failed");
+
+    const unsupported = classifyPrismaDiagnosticFailure(
+      prismaError({
+        kind: "UnsupportedNativeDataType",
+        originalCode: "N/A",
+        originalMessage: "Unsupported column type hidden_type",
+        type: "hidden_type",
+      }),
+    );
+    expect(unsupported).toMatchObject({
+      classification: "unsupported_column_type",
+      causeKind: "UnsupportedNativeDataType",
+      loginRejected: false,
+      queryFailed: true,
+      authenticated: true,
+    });
+    expect(safeStringified(unsupported)).not.toContain("hidden_type");
+
+    const auth = classifyPrismaDiagnosticFailure(
+      prismaError({
+        kind: "AuthenticationFailed",
+        originalMessage: "password authentication failed for hidden-user",
+      }),
+    );
+    expect(auth).toMatchObject({
+      classification: "authentication_failed",
+      causeKind: "AuthenticationFailed",
+      loginRejected: true,
+      queryFailed: false,
+      connectionPhase: false,
+      authenticated: false,
+    });
+    expect(safeStringified(auth)).not.toContain("hidden-user");
+
+    const unknownAdapter = classifyPrismaDiagnosticFailure(
+      prismaError({
+        kind: "SomeNewAdapterFailure",
+        originalMessage: "hidden adapter message",
+      }),
+    );
+    expect(unknownAdapter).toMatchObject({
+      classification: "adapter_error",
+      loginRejected: false,
+      queryFailed: false,
+      connectionPhase: false,
+      authenticated: null,
+    });
+    expect(unknownAdapter.causeKind).toBeUndefined();
+    expect(safeStringified(unknownAdapter)).not.toContain("SomeNewAdapterFailure");
+    expect(safeStringified(unknownAdapter)).not.toContain("hidden adapter message");
+
+    const sqlState = classifyPrismaDiagnosticFailure(
+      prismaError({
+        kind: "postgres",
+        code: "42501",
+        message: "permission denied for hidden_table",
+      }),
+    );
+    expect(sqlState).toMatchObject({
+      classification: "insufficient_privilege",
+      sqlstate: "42501",
+      causeKind: "postgres",
+      queryFailed: true,
+      authenticated: true,
+    });
+
+    const table = classifyPrismaDiagnosticFailure(
+      prismaError({ kind: "TableDoesNotExist", originalCode: "42P01" }),
+    );
+    expect(table).toMatchObject({
+      classification: "table_not_found",
+      sqlstate: "42P01",
+      causeKind: "TableDoesNotExist",
+      queryFailed: true,
+      authenticated: true,
+    });
+  });
+
   it("confirms local parsing and exact credential decoding without exposing values", () => {
     const summary = evaluateLocalHostedConnection(uriFor(), secretPassword);
     expect(summary).toEqual({

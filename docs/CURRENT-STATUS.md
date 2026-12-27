@@ -26,6 +26,14 @@ is unresolved pending hosted runtime isolation.
   and driver comparison, and with `-PrepareHostedVerification` copies the
   temporary Netlify verification variables to the clipboard without printing
   them.
+- **Test C diagnosis corrected.** The Prisma diagnostic query used
+  `current_database::text` instead of `current_database()::text`, causing
+  `42703 ColumnNotFound`. A disposable local PostgreSQL 17.12 check with the
+  installed Prisma 7.8.0 adapter confirmed `SELECT 1`, explicit `::text` casts
+  and PostgreSQL `name` values all deserialize correctly; the hosted COM roster
+  function returns `text`. The diagnostic query and safe error classification
+  were corrected; no production query defect was demonstrated and Test D now
+  runs after post-authentication Test C failures.
 - **Unchanged controls.** TLS verification, Google-only authentication, MFA,
   RBAC, roster controls, release binding, least-privilege roles and private API
   access were not changed. No password was rotated.

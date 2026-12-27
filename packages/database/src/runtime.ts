@@ -12,8 +12,10 @@ export {
 } from "./postgres-tls.js";
 // Temporary incident diagnostics; remove after hosted authentication is resolved.
 export {
+  DIAG_PRISMA_IDENTITY_SQL,
   HOSTED_WEB_DIAG_EXPECTED,
   HOSTED_WEB_DIAG_ENVIRONMENT,
+  classifyPrismaDiagnosticFailure,
   createHostedDiagnosticVerificationMaterial,
   evaluateHostedDiagnosticSecrets,
   evaluateLocalHostedConnection,
@@ -21,4 +23,5 @@ export {
   type DriverComparisonResult,
   type HostedRuntimeDiagnosticInspection,
   type LocalConnectionDiagnostic,
+  type PrismaDiagnosticFailure,
 } from "./postgres-diagnostics.js";
